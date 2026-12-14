@@ -27,6 +27,7 @@ captured from. The commit-by-commit triage/port ledger lives in
 
 | Version | Date | Commit | Upstream pin | npm catalog | Headline |
 |---|---|---|---|---|---|
+| [`v1.11.39`](#v11139) | 2026-12-14 | `85a6d8c` | `9a1e8eb23` | pi-ai 1.10.0 | The fork's own module path: root `github.com/witsaba/go-pi` and `env` `github.com/witsaba/go-pi/env` — every import, all three `go.mod` files, the embedded pi-env daemons, the release automation and the docs re-pointed. First tag under the fork's path; the inherited `sky-valley/pi` tags cannot install it. Tags `v1.11.39` and `env/v1.11.39` |
 | [`v1.10.38`](#v11038) | 2026-12-12 | `ae997e6` | `06186461d` | pi-ai 1.10.0 | Release v1.10.0 crossed — catalog 1,020,024→1,016,747 B, 1703→1693 models (+9/−19; GPT-6.3 Astra on six providers, GPT-5 batch/fast/pro and o3 variants retired on OpenRouter and the Vercel AI Gateway, Qwen Token Plan thinking can be turned off); Anthropic OAuth requests can keep tool names (`ClaudeCodeToolNames`), kept terminals take input at once, context files load once through symlinks and casing. Tags `v1.10.38` and `env/v1.10.38` |
 | [`v1.9.37`](#v1937) | 2026-12-11 | `298fbda` | `dac18937f` | pi-ai 1.9.1 | Release v1.9.1 crossed — catalog 1,016,875→1,020,024 B, 1703 models (+20/−20; Fireworks spot routers, Radius's routing aliases retired); pi-env fuzzy file search and kept terminals; the system prompt names the model; radius defaults to deepseek-v4.1-flash; pi-env files in each platform's data folders |
 | [`v1.9.36`](#v1936) | 2026-12-10 | `5ef0c24` | `7f3e4fa79` | pi-ai 1.9.0 | Release v1.9.0 crossed — catalog 991,136→1,016,875 B, 1666→1703 models (+59/−22; MiniMax M4, Claude Mythos 5.x on OpenRouter, Muse Ember 1.1, Qwen 4 35B-A3B), 43→44 providers (google-ai-ultra listed, its provider queued as row 30); fuzzy model lookup prefers the lowest rank; SSH targets trust only known hosts and can ride the app's master connection and identity agent; pi-env `Connection.Close` returns once everything it started is gone; supportsTemperature gate reverted with upstream |
@@ -69,6 +70,46 @@ captured from. The commit-by-commit triage/port ledger lives in
 | [`v0.1.0`](#v010) | 2026-06-10 | `1210b0a` | — | — | Initial tagged baseline |
 
 ## Notes
+
+### v1.11.39
+The fork's first release under its own module path. This repository is
+`witsaba/go-pi`, a fork of `sky-valley/pi`; until now every Go module in the
+tree still declared the upstream repository's path, so the fork could not be
+imported as `github.com/witsaba/go-pi` — the module proxy rejects a module
+whose declared path differs from the requested one, and every tag inherited
+from `sky-valley/pi` points at a commit whose `go.mod` declares the old path.
+
+Across the release:
+- **The root module is `github.com/witsaba/go-pi`** (was
+  `github.com/sky-valley/pi`): 420 import sites rewritten across `ai`, `agent`,
+  `coding`, `cmd`, `chord`, `schema`, `telemetry`, `internal` and `env`.
+- **`env/` is `github.com/witsaba/go-pi/env`** (was
+  `github.com/sky-valley/pi/env`) and now requires the fork root, with a local
+  `replace github.com/witsaba/go-pi => ../` so the submodule builds against the
+  tree it lives in. A replace directive in a dependency module is ignored by
+  consumers, so the published `env` module still resolves the root from the
+  proxy.
+- **`difftest/`** (module `pidiff`, internal, never published) requires and
+  replaces the fork root.
+- **The embedded pi-env daemons were regenerated** (`go generate ./...` in
+  `env`): the daemon source changed, and `TestEmbeddedDaemonsAreCurrent`
+  fails while the embedded binaries are stale.
+- **The release automation follows the fork**: `.github/scripts/release.sh`
+  defaults to `witsaba/go-pi`, and the env-bump step requires the fork root.
+- **The docs and the local skills follow the fork**: README, `env/README`,
+  `difftest/README`, `docs/UPSTREAM.md` (a new "Fork divergence" section),
+  `docs/RELEASES.md`, and the `pi-sync` / `pi-triage` skills — the sync skill
+  now carries a hard rule: never re-introduce `github.com/sky-valley/pi`.
+
+Version: **v1.11.39**. The port's rule is that `major.minor` follows the
+upstream pi-ai catalog's `major.minor` and the patch is the port's own
+monotonic counter. That rule is deliberately broken once here: the module path
+changed, so the fork needs its own minor line to mark the break, and the
+patch counter continues where it was (38 → 39). The next upstream-crossing
+release returns the line to following pi-ai.
+
+Upstream is unchanged: the pin is still `9a1e8eb23` and the catalog is still
+pi-ai 1.10.0 (1,693 models across 44 providers). This release ports nothing.
 
 ### v1.10.38
 Upstream sync `dac18937f → 06186461d` (pi 1.10.0), one cycle since v1.9.37:
@@ -564,7 +605,7 @@ mid-conversation effort, Xiaomi MiMo's on/off thinking, Codex GPT-6.1 Sol at
 NVIDIA's Nemotron 3.5 Super VL and Xiaomi's MiMo v2.6 Pro.
 
 This cycle:
-- **pi-env, ported whole.** `github.com/sky-valley/pi/env` mirrors
+- **pi-env, ported whole.** `github.com/witsaba/go-pi/env` mirrors
   `@earendil-works/pi-env`: `ConnectSSH` checks the host key, detects the
   remote platform, deploys the daemon by SHA-256 and returns a
   `RemoteExecutionEnv` for files, commands, terminals and watches. The daemon,
