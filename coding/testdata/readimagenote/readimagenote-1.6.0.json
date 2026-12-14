@@ -1,0 +1,101 @@
+{
+	"piCodingAgentVersion": "1.6.0",
+	"rows": [
+		{
+			"file": "pixel.png",
+			"model": "vision",
+			"modelInput": [
+				"text",
+				"image"
+			],
+			"text": "Read image file [image/png]",
+			"blocks": [
+				"text",
+				"image"
+			],
+			"structured": {
+				"type": "image",
+				"data": "string",
+				"mimeType": "image/png",
+				"note": "Read image file [image/png]"
+			},
+			"details": null
+		},
+		{
+			"file": "pixel.png",
+			"model": "text-only",
+			"modelInput": [
+				"text"
+			],
+			"text": "Read image file [image/png]",
+			"blocks": [
+				"text",
+				"image"
+			],
+			"structured": {
+				"type": "image",
+				"data": "string",
+				"mimeType": "image/png",
+				"note": "Read image file [image/png]"
+			},
+			"details": {
+				"imageUnsupportedByModel": "text-only"
+			}
+		},
+		{
+			"file": "pixel.png",
+			"model": "none",
+			"modelInput": null,
+			"text": "Read image file [image/png]",
+			"blocks": [
+				"text",
+				"image"
+			],
+			"structured": {
+				"type": "image",
+				"data": "string",
+				"mimeType": "image/png",
+				"note": "Read image file [image/png]"
+			},
+			"details": null
+		},
+		{
+			"file": "broken.png",
+			"model": "vision",
+			"modelInput": [
+				"text",
+				"image"
+			],
+			"text": "Read image file [image/png]\n[Image omitted: could not be resized below the inline image size limit.]",
+			"blocks": [
+				"text"
+			],
+			"structured": "Read image file [image/png]\n[Image omitted: could not be resized below the inline image size limit.]",
+			"details": null
+		},
+		{
+			"file": "broken.png",
+			"model": "text-only",
+			"modelInput": [
+				"text"
+			],
+			"text": "Read image file [image/png]\n[Image omitted: could not be resized below the inline image size limit.]",
+			"blocks": [
+				"text"
+			],
+			"structured": "Read image file [image/png]\n[Image omitted: could not be resized below the inline image size limit.]",
+			"details": null
+		},
+		{
+			"file": "broken.png",
+			"model": "none",
+			"modelInput": null,
+			"text": "Read image file [image/png]\n[Image omitted: could not be resized below the inline image size limit.]",
+			"blocks": [
+				"text"
+			],
+			"structured": "Read image file [image/png]\n[Image omitted: could not be resized below the inline image size limit.]",
+			"details": null
+		}
+	]
+}
