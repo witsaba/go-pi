@@ -17,16 +17,10 @@ Go module path in the tree was rewritten to the fork's own:
 | `env/` | `github.com/sky-valley/pi/env` | `github.com/witsaba/go-pi/env` |
 | `difftest/` | `pidiff` (internal harness, not published) | unchanged |
 
-The rename landed as a chain, one commit per unit:
-
-| Commit | What it did |
-|---|---|
-| `b95aec1` | the root module and every import site in it |
-| `735a95f` | the `env/` module, its import sites, its require and its local replace |
-| `754fc91` | the embedded pi-env daemons, regenerated because the daemon source changed |
-| `9acf5b2` | the internal `difftest` harness |
-| `8e379be` | this section, the README, the skills and the release automation |
-| `a88a907` | the env require at `v1.11.39` and the release request |
+The rename landed as the fork's **first commit** (`85a6d8c`): the whole tree
+in one commit, because a module rename is atomic — every import site has to
+move together or the tree stops building. The fork's history starts there; it
+carries none of the port's earlier commits.
 
 Consequences for the sync pipeline — read this before porting or merging anything:
 
@@ -38,17 +32,20 @@ Consequences for the sync pipeline — read this before porting or merging anyth
   nothing. The old path is named in this file and in the skills on purpose — it
   is the provenance of the rename, not a leftover.
 - `env/go.mod` requires the fork root and carries a local
-  `replace github.com/witsaba/go-pi => ../` (added in `735a95f`). A replace
-  directive in a dependency module is ignored by consumers, so the published
-  `env` module still resolves the root from the module proxy.
+  `replace github.com/witsaba/go-pi => ../`. A replace directive in a
+  dependency module is ignored by consumers, so the published `env` module
+  still resolves the root from the module proxy.
 - The port's tags are the fork's: `vX.Y.Z` and `env/vX.Y.Z` on `witsaba/go-pi`.
-  The tags inherited from `sky-valley/pi` still point at commits whose `go.mod`
-  declares the old path, so **they cannot be used to install the fork** — the
-  proxy rejects a module whose declared path differs from the requested one.
+  The tags inherited from `sky-valley/pi` pointed at commits whose `go.mod`
+  declared the old path, so **they could never install the fork** — the proxy
+  rejects a module whose declared path differs from the requested one — and
+  they have been removed from the fork's remote. The port's own tags are
+  untouched on `sky-valley/pi`, and the port's earlier release history stays
+  in that repository's `docs/RELEASES.md`.
   The fork's first release under its own path is `v1.11.39`.
 - The embedded pi-env daemons (`env/bin`) are rebuilt from source whenever the
   daemon source changes (`go generate ./...` in `env`); the rename changed it,
-  so they were regenerated in `754fc91`.
+  so they were regenerated in the first commit.
 
 Everything below this section describes **upstream** provenance and is unchanged
 by the fork.
