@@ -107,13 +107,15 @@ func startMCP(ctx context.Context, cwd string, trustProject, disabled bool) mcpS
 	}
 	bridge := mcp.Connect(ctx, cfg, mcp.Options{WorkDir: cwd})
 	startup.bridge = bridge
-	for _, d := range bridge.Diagnostics {
-		startup.notes = append(startup.notes, d.String())
-	}
 	for _, srv := range bridge.Servers {
 		startup.servers = append(startup.servers, srv.Name)
 	}
 	startup.tools = bridge.Tools()
+	// Tools() records a diagnostic for every tool it could not build, so the
+	// bridge's diagnostics are copied after the call, not before it.
+	for _, d := range bridge.Diagnostics {
+		startup.notes = append(startup.notes, d.String())
+	}
 	return startup
 }
 
@@ -210,6 +212,7 @@ func main() {
 	}
 	if startup.bridge != nil {
 		defer startup.bridge.Close()
+		onExit(func() { _ = startup.bridge.Close() })
 	}
 
 	sess, err := newSession(model, cwd, system, think, startup.tools)
@@ -487,9 +490,27 @@ Flags:
 }
 
 func fatal(err error) {
+	runExitHooks()
 	fmt.Fprintf(os.Stderr, "pi: %v\n", err)
 	os.Exit(1)
 }
+
+// exitHooks are the cleanups that run when the CLI exits through fatal, where
+// deferred functions do not run. The MCP servers are registered here so a
+// failed request does not leave their processes behind.
+var exitHooks []func()
+
+// runExitHooks runs the registered cleanups once, in registration order.
+func runExitHooks() {
+	hooks := exitHooks
+	exitHooks = nil
+	for _, hook := range hooks {
+		hook()
+	}
+}
+
+// onExit registers a cleanup that fatal runs before it exits.
+func onExit(hook func()) { exitHooks = append(exitHooks, hook) }
 
 func sortedProviders() []string {
 	p := ai.GetProviders()

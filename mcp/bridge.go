@@ -115,6 +115,7 @@ func (b *Bridge) Close() error {
 // "mcp__<server>__<tool>".
 func (b *Bridge) Tools() []agent.AgentTool {
 	var out []agent.AgentTool
+	seen := map[string]bool{}
 	for _, srv := range b.Servers {
 		for _, def := range srv.Tools {
 			tool, err := srv.tool(def)
@@ -122,6 +123,14 @@ func (b *Bridge) Tools() []agent.AgentTool {
 				b.Diagnostics = append(b.Diagnostics, Diagnostic{Server: srv.Name, Message: err.Error()})
 				continue
 			}
+			if seen[tool.Name] {
+				b.Diagnostics = append(b.Diagnostics, Diagnostic{
+					Server:  srv.Name,
+					Message: fmt.Sprintf("tool %q exposes the same name as another tool; skipped", def.Name),
+				})
+				continue
+			}
+			seen[tool.Name] = true
 			out = append(out, tool)
 		}
 	}
@@ -154,9 +163,46 @@ func (s *Server) Close() error {
 	return firstErr
 }
 
-// ToolName is the name a server's tool is exposed under.
+// ToolName is the name a server's tool is exposed under. Characters a
+// provider does not accept in a tool name are replaced with "_", and the
+// result is bounded to the provider's limit, so an unusual server tool name
+// cannot make the provider reject the whole tool declaration.
 func ToolName(server, tool string) string {
-	return "mcp__" + server + "__" + tool
+	prefix := "mcp__" + sanitizeToolName(server) + "__"
+	body := sanitizeToolName(tool)
+	const maxToolName = 64
+	if room := maxToolName - len(prefix); room < 1 {
+		// The server name alone fills the limit: cut the prefix so the tool
+		// still gets a name instead of an empty one.
+		return truncateName(prefix, maxToolName)
+	} else if len(body) > room {
+		body = truncateName(body, room)
+	}
+	if body == "" {
+		return truncateName(prefix, maxToolName)
+	}
+	return prefix + body
+}
+
+// sanitizeToolName keeps the characters a provider accepts in a tool name.
+func sanitizeToolName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	return b.String()
+}
+
+func truncateName(name string, limit int) string {
+	if len(name) <= limit {
+		return name
+	}
+	return name[:limit]
 }
 
 // connectServer starts one server and lists its tools.
@@ -274,8 +320,14 @@ func (s *Server) tool(def *mcpsdk.Tool) (agent.AgentTool, error) {
 			}
 		}
 	}
-	if params.Type == "" {
+	// A tool's arguments are always an object. A schema that says otherwise,
+	// or that carries a "type" the schema model could not read, would be sent
+	// to the provider as an invalid declaration and fail every call.
+	if params.Type == "" && len(params.Extra) == 0 {
 		params.Type = "object"
+	}
+	if err := checkObjectSchema(params); err != nil {
+		return agent.AgentTool{}, fmt.Errorf("tool %q: %w", def.Name, err)
 	}
 	if params.Type == "object" && params.Properties == nil {
 		params.Properties = map[string]*ai.Schema{}
@@ -304,6 +356,19 @@ func (s *Server) tool(def *mcpsdk.Tool) (agent.AgentTool, error) {
 			}, nil
 		},
 	}, nil
+}
+
+// checkObjectSchema rejects an input schema that is not an object schema.
+func checkObjectSchema(params *ai.Schema) error {
+	// "type" that the schema model could not read lands in Extra; it was not a
+	// type name, so the declaration would carry the original value as well.
+	if _, bad := params.Extra["type"]; bad {
+		return fmt.Errorf("input schema has a type that is not a single type name")
+	}
+	if params.Type != "object" {
+		return fmt.Errorf("input schema type %q is not object", params.Type)
+	}
+	return nil
 }
 
 // mapContent turns MCP content into the content the model sees.

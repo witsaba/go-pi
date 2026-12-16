@@ -25,9 +25,9 @@ Branch: `feature/mcp-bridge` (from `main` @ ef8d5d2). Delivery strategy: `ask-on
 
 ## Tasks
 
-- **T1** — `mcp` package: `mcp.json` config loading, validation, merge and diagnostics. Links S5, S4. Route: parent (inline). Status: pending. Commit: —
-- **T2** — `mcp` package: stdio bridge — connect, list tools, expose them as pi tools named `mcp__<server>__<tool>`, call a tool and map its result. Links S2, S3, S4, S6. Route: parent (inline). Status: pending. Commit: —
-- **T3** — Wire the bridge into go-pi: session construction and the `pi` CLI (enable/disable, project trust). Links S2, S5. Route: parent (inline). Status: pending. Commit: —
+- **T1** — `mcp` package: `mcp.json` config loading, validation, merge and diagnostics. Links S5, S4. Route: parent (inline). Status: done. Commit: `3a77595`.
+- **T2** — `mcp` package: stdio bridge — connect, list tools, expose them as pi tools named `mcp__<server>__<tool>`, call a tool and map its result. Links S2, S3, S4, S6. Route: parent (inline). Status: done. Commit: `75ae722`.
+- **T3** — Wire the bridge into go-pi: session construction and the `pi` CLI (enable/disable, project trust). Links S2, S5. Route: parent (inline). Status: done. Commit: `b015134`.
 - **T4** — Docs: `docs/mcp.md` and the README feature list. Links S1, S2. Route: parent (inline). Status: pending. Commit: —
 - **T5** — Verification: focused tests, full suite, `go vet`, and an independent verifier pass. Links S2. Route: parent + `gentle-ai-verify`. Status: pending. Commit: —
 
@@ -40,3 +40,7 @@ Branch: `feature/mcp-bridge` (from `main` @ ef8d5d2). Delivery strategy: `ask-on
 - **L5** — Divergence recorded: S3 adds `github.com/modelcontextprotocol/go-sdk` (and its `google/jsonschema-go` dependency) where upstream row 21 planned a dependency-free port. Accepted by the user in the questionnaire; the bridge is a deliberate architectural choice, so the eventual row-21 port must either replace the bridge or reconcile with it.
 - **L6** — Assumptions (not user-specified, flagged as assumptions): global config path `~/.pi/agent/mcp.json`; project config path `<cwd>/.pi/mcp.json`, falling back to `<cwd>/.mcp.json` when the former is absent; the project file is read only when the project is trusted; project entries override global entries with the same server name; MCP servers load by default when a config file exists, and `--no-mcp` disables them; `--trust-project` is the CLI's explicit trust signal; tool names are `mcp__<server>__<tool>` (the convention upstream's tool matcher already assumes).
 - **L7** — Risk line: `Risk: item 5 (a new external runtime dependency and a new CLI/config surface reach beyond the change; a mistake is hard to detect from the port's own tests alone)`. Verification rule: independent `gentle-ai-verify` pass over the bridge's public surface before closing, in addition to the focused and full test suites.
+- **L8** — Work units (branch `feature/mcp-bridge`, base `ef8d5d2`): `3a77595` config loader (471 lines), `75ae722` stdio bridge + the SDK dependency (621 lines), `b015134` CLI and session wiring (267 lines). Slice boundary: the feature crosses the ~400-line review size at `3a77595`; the delivery shape is chosen when the user asks to publish.
+- **L9** — T1–T3 verified: `go test ./mcp/` and `go test ./cmd/pi/` pass. The bridge's protocol path is covered by a helper MCP server that the test binary serves over stdio (the real transport, not a fake), so tool listing, schema carry-over, text and image results, a failing tool and a server that cannot start are all exercised end to end.
+- **L10** — Design note: the SDK ties a session to the context it was connected with, so the bridge gives each server its own cancellable context and never cancels the handshake context after connecting; the connect timeout is enforced by racing the handshake and killing the process on expiry.
+

@@ -77,3 +77,26 @@ func writeConfig(t *testing.T, path, content string) {
 		t.Fatalf("write %s: %v", path, err)
 	}
 }
+
+// TestExitHooksRunOnTheFatalPath covers the cleanup that has to happen when
+// the CLI exits through fatal, where deferred calls do not run: the MCP server
+// processes must not be left behind.
+func TestExitHooksRunOnTheFatalPath(t *testing.T) {
+	ran := 0
+	onExit(func() { ran++ })
+	onExit(func() { ran++ })
+
+	runExitHooks()
+
+	if ran != 2 {
+		t.Fatalf("cleanups ran %d times, want 2", ran)
+	}
+	if len(exitHooks) != 0 {
+		t.Errorf("exitHooks = %d after running, want none", len(exitHooks))
+	}
+	// A second exit must not run the same cleanups again.
+	runExitHooks()
+	if ran != 2 {
+		t.Errorf("cleanups ran %d times after a second exit, want 2", ran)
+	}
+}

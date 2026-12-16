@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -348,3 +349,87 @@ func TestBridgeToolCallHasADeadline(t *testing.T) {
 	}
 	t.Fatal("no mcp__helper__hang tool")
 }
+
+// TestBridgeSanitizesToolNames covers a server that announces tool names a
+// provider would reject: the exposed name must stay provider-safe, or the
+// whole tool declaration is refused.
+func TestBridgeSanitizesToolNames(t *testing.T) {
+	cases := []struct{ server, tool, want string }{
+		{"docs", "search", "mcp__docs__search"},
+		{"docs", "fs.search", "mcp__docs__fs_search"},
+		{"docs", "bad name!", "mcp__docs__bad_name_"},
+		{"docs", "tool/with/slash", "mcp__docs__tool_with_slash"},
+	}
+	for _, c := range cases {
+		got := ToolName(c.server, c.tool)
+		if got != c.want {
+			t.Errorf("ToolName(%q, %q) = %q, want %q", c.server, c.tool, got, c.want)
+		}
+		if !toolNamePattern.MatchString(got) {
+			t.Errorf("ToolName(%q, %q) = %q, which a provider would reject", c.server, c.tool, got)
+		}
+	}
+	long := ToolName("server", strings.Repeat("x", 200))
+	if len(long) > 64 {
+		t.Errorf("a long tool name is %d chars, want at most 64", len(long))
+	}
+	if !toolNamePattern.MatchString(long) {
+		t.Errorf("a long tool name %q is not provider-safe", long)
+	}
+}
+
+// TestBridgeSkipsToolsWithUnusableSchemas covers a server whose input schema
+// is not an object schema: the tool must be skipped with a diagnostic rather
+// than declared with a schema that fails every call.
+func TestBridgeSkipsToolsWithUnusableSchemas(t *testing.T) {
+	b := &Bridge{}
+	b.Servers = []*Server{{Name: "s", Tools: []*mcpsdk.Tool{
+		{Name: "stringy", InputSchema: map[string]any{"type": "string"}},
+		{Name: "badtype", InputSchema: map[string]any{"type": 123}},
+		{Name: "good", InputSchema: map[string]any{"type": "object", "properties": map[string]any{}}},
+		{Name: "noschema"},
+	}}}
+
+	tools := b.Tools()
+	names := map[string]bool{}
+	for _, tool := range tools {
+		names[tool.Name] = true
+	}
+	if names["mcp__s__stringy"] {
+		t.Error("a non-object schema was exposed as a usable tool")
+	}
+	if names["mcp__s__badtype"] {
+		t.Error("a schema with a non-string type was exposed as a usable tool")
+	}
+	if !names["mcp__s__good"] {
+		t.Error("the valid tool was not exposed")
+	}
+	if !names["mcp__s__noschema"] {
+		t.Error("a tool with no input schema was not exposed")
+	}
+	if len(b.Diagnostics) != 2 {
+		t.Errorf("diagnostics = %v, want one per skipped tool", b.Diagnostics)
+	}
+}
+
+// TestBridgeSkipsDuplicateToolNames covers two server tools that expose the
+// same name after sanitizing: the second one must not be declared twice.
+func TestBridgeSkipsDuplicateToolNames(t *testing.T) {
+	b := &Bridge{}
+	b.Servers = []*Server{{Name: "s", Tools: []*mcpsdk.Tool{
+		{Name: "a.b", InputSchema: map[string]any{"type": "object"}},
+		{Name: "a_b", InputSchema: map[string]any{"type": "object"}},
+	}}}
+
+	tools := b.Tools()
+	if len(tools) != 1 {
+		t.Fatalf("tools = %d, want 1 (the second name is taken)", len(tools))
+	}
+	if len(b.Diagnostics) != 1 {
+		t.Errorf("diagnostics = %v, want one for the skipped duplicate", b.Diagnostics)
+	}
+}
+
+// toolNamePattern is the character set and length a provider accepts in a
+// tool name.
+var toolNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
