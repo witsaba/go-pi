@@ -82,6 +82,15 @@ func serveHelper() error {
 		}, nil
 	})
 
+	srv.AddTool(&mcpsdk.Tool{
+		Name:        "hang",
+		Description: "never answers",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+
 	return srv.Run(context.Background(), &mcpsdk.StdioTransport{})
 }
 
@@ -259,4 +268,83 @@ func TestBridgeKeepsWorkingServersWhenOneFails(t *testing.T) {
 	if len(bridge.Tools()) == 0 {
 		t.Error("tools = none, want the helper's tools")
 	}
+}
+
+// TestListAllToolsStopsOnARepeatedCursor covers a server that hands back the
+// same pagination cursor forever: discovery must end with an error instead of
+// looping and keeping the session from ever starting.
+func TestListAllToolsStopsOnARepeatedCursor(t *testing.T) {
+	calls := 0
+	list := func(cursor string) ([]*mcpsdk.Tool, string, error) {
+		calls++
+		if calls > 50 {
+			t.Fatal("listAllTools kept following a repeated cursor")
+		}
+		return []*mcpsdk.Tool{{Name: "tool"}}, "same-cursor", nil
+	}
+
+	_, err := listAllTools(list)
+	if err == nil {
+		t.Fatal("listAllTools returned no error for a repeated cursor")
+	}
+	if !strings.Contains(err.Error(), "cursor") {
+		t.Errorf("error = %v, want it to mention the cursor", err)
+	}
+	if calls > 2 {
+		t.Errorf("listAllTools called the server %d times, want it to stop at the repeat", calls)
+	}
+}
+
+func TestListAllToolsFollowsAChainOfCursors(t *testing.T) {
+	pages := map[string]struct {
+		tools []*mcpsdk.Tool
+		next  string
+	}{
+		"":       {tools: []*mcpsdk.Tool{{Name: "one"}}, next: "page-2"},
+		"page-2": {tools: []*mcpsdk.Tool{{Name: "two"}}, next: "page-3"},
+		"page-3": {tools: []*mcpsdk.Tool{{Name: "three"}}},
+	}
+	list := func(cursor string) ([]*mcpsdk.Tool, string, error) {
+		page, ok := pages[cursor]
+		if !ok {
+			return nil, "", nil
+		}
+		return page.tools, page.next, nil
+	}
+
+	tools, err := listAllTools(list)
+	if err != nil {
+		t.Fatalf("listAllTools: %v", err)
+	}
+	if len(tools) != 3 {
+		t.Fatalf("tools = %d, want 3", len(tools))
+	}
+}
+
+// TestBridgeToolCallHasADeadline covers a server that accepts a call and never
+// answers: the call must fail once the bridge's call timeout elapses instead
+// of stalling the model's tool execution forever.
+func TestBridgeToolCallHasADeadline(t *testing.T) {
+	bridge := Connect(context.Background(), helperConfig(), Options{
+		ConnectTimeout: 30 * time.Second,
+		CallTimeout:    300 * time.Millisecond,
+	})
+	defer bridge.Close()
+
+	for _, tool := range bridge.Tools() {
+		if tool.Name != "mcp__helper__hang" {
+			continue
+		}
+		start := time.Now()
+		_, err := tool.Execute(context.Background(), "call-1", map[string]any{}, nil)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("Execute returned no error for a server that never answers")
+		}
+		if elapsed > 5*time.Second {
+			t.Errorf("Execute took %s, want it to stop at the call timeout", elapsed)
+		}
+		return
+	}
+	t.Fatal("no mcp__helper__hang tool")
 }

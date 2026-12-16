@@ -27,6 +27,12 @@ const (
 // answer its first request.
 const DefaultConnectTimeout = 15 * time.Second
 
+// DefaultCallTimeout bounds how long one tool call may take. A server that
+// accepts a call and never answers must not stall the model's tool execution:
+// the call fails once the bound elapses, leaving the server connected for the
+// calls that do answer.
+const DefaultCallTimeout = 2 * time.Minute
+
 // stderrLimit bounds how much of a server's stderr is kept for diagnostics.
 const stderrLimit = 8 * 1024
 
@@ -35,6 +41,10 @@ type Options struct {
 	// ConnectTimeout bounds the time one server may take to start and answer
 	// its first request. Zero means DefaultConnectTimeout.
 	ConnectTimeout time.Duration
+	// CallTimeout bounds the time one tool call may take. Zero means
+	// DefaultCallTimeout. A caller that passes its own deadline keeps it when
+	// that deadline is earlier.
+	CallTimeout time.Duration
 	// Env is the environment the server processes inherit. Empty means the
 	// current process's environment.
 	Env []string
@@ -48,6 +58,13 @@ func (o Options) connectTimeout() time.Duration {
 		return o.ConnectTimeout
 	}
 	return DefaultConnectTimeout
+}
+
+func (o Options) callTimeout() time.Duration {
+	if o.CallTimeout > 0 {
+		return o.CallTimeout
+	}
+	return DefaultCallTimeout
 }
 
 // Bridge holds the MCP servers a session is connected to and the tools they
@@ -118,8 +135,9 @@ type Server struct {
 	// Tools are the tools the server announced.
 	Tools []*mcpsdk.Tool
 
-	session *mcpsdk.ClientSession
-	cancel  context.CancelFunc
+	session     *mcpsdk.ClientSession
+	callTimeout time.Duration
+	cancel      context.CancelFunc
 }
 
 // Close disconnects the server and stops its process.
@@ -192,24 +210,50 @@ func connectServer(parent context.Context, name string, sc ServerConfig, opts Op
 		return nil, fmt.Errorf("list tools: %w%s", err, stderrSuffix(stderr))
 	}
 
-	return &Server{Name: name, Tools: tools, session: session, cancel: srvCancel}, nil
+	return &Server{
+		Name:        name,
+		Tools:       tools,
+		session:     session,
+		callTimeout: opts.callTimeout(),
+		cancel:      srvCancel,
+	}, nil
 }
 
 // listTools asks the server for every tool it exposes, following the
 // pagination cursor.
 func listTools(ctx context.Context, session *mcpsdk.ClientSession) ([]*mcpsdk.Tool, error) {
+	return listAllTools(func(cursor string) ([]*mcpsdk.Tool, string, error) {
+		res, err := session.ListTools(ctx, &mcpsdk.ListToolsParams{Cursor: cursor})
+		if err != nil {
+			return nil, "", err
+		}
+		return res.Tools, res.NextCursor, nil
+	})
+}
+
+// listAllTools collects every page of a paginated list.
+//
+// A server that keeps handing back the same cursor would otherwise be followed
+// forever, keeping the session from ever starting, so a repeated cursor ends
+// the listing with an error.
+func listAllTools(list func(cursor string) (tools []*mcpsdk.Tool, next string, err error)) ([]*mcpsdk.Tool, error) {
 	var tools []*mcpsdk.Tool
 	var cursor string
+	seen := map[string]bool{}
 	for {
-		res, err := session.ListTools(ctx, &mcpsdk.ListToolsParams{Cursor: cursor})
+		page, next, err := list(cursor)
 		if err != nil {
 			return nil, err
 		}
-		tools = append(tools, res.Tools...)
-		if res.NextCursor == "" {
+		tools = append(tools, page...)
+		if next == "" {
 			return tools, nil
 		}
-		cursor = res.NextCursor
+		if seen[next] {
+			return nil, fmt.Errorf("pagination cursor %q repeated: the server's tool list does not terminate", next)
+		}
+		seen[next] = true
+		cursor = next
 	}
 }
 
@@ -244,6 +288,11 @@ func (s *Server) tool(def *mcpsdk.Tool) (agent.AgentTool, error) {
 		Parameters:  params,
 		Label:       name,
 		Execute: func(ctx context.Context, toolCallID string, args map[string]any, onUpdate agent.ToolUpdateFunc) (agent.AgentToolResult, error) {
+			if s.callTimeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, s.callTimeout)
+				defer cancel()
+			}
 			res, err := s.session.CallTool(ctx, &mcpsdk.CallToolParams{Name: def.Name, Arguments: args})
 			if err != nil {
 				return agent.AgentToolResult{}, fmt.Errorf("call %s: %w", def.Name, err)
