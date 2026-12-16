@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/witsaba/go-pi v1.11.39
+	github.com/witsaba/go-pi v1.11.40
 	golang.org/x/sys v0.48.0
 )
 
