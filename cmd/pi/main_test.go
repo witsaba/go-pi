@@ -168,7 +168,7 @@ func TestCLICloudflareRequestReachesTheAccount(t *testing.T) {
 	}
 	model := *catalog
 	model.BaseURL = server.URL + "/" + strings.TrimPrefix(catalog.BaseURL, "https://")
-	sess, err := newSession(&model, t.TempDir(), "", "")
+	sess, err := newSession(&model, t.TempDir(), "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

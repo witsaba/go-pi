@@ -22,6 +22,7 @@ for cancellation, goroutines for parallel tool execution).
 | [`agent`](agent/) | `@earendil-works/pi-agent-core` | The agent runtime: low-level `AgentLoop`, the stateful `Agent` with tool calling, hooks, steering/follow-up queues, sequential + parallel tool execution. |
 | [`coding`](coding/) | `@earendil-works/pi-coding-agent` | The coding agent: the eight built-in tools (`read`, `write`, `edit`, `bash`, `powershell`, `ls`, `find`, `grep`), the system prompt builder (with AGENTS.override.md/AGENTS.md/CLAUDE.md context files + Agent Skills), model resolver, the session runner, and JSONL session persistence. |
 | [`cmd/pi`](cmd/pi/) | `pi` CLI | The `pi` command — print mode, interactive REPL with slash commands, session resume, `pi models`, `pi sessions`. |
+| [`mcp`](mcp/) | `@earendil-works/pi-mcp` (subset) | Bridge to MCP servers: reads `mcp.json`, starts the configured servers over stdio and exposes their tools to the model as `mcp__<server>__<tool>`. stdio and tools only — see [docs/mcp.md](docs/mcp.md). |
 | [`env`](env/) | `@earendil-works/pi-env` | A remote execution environment over SSH: `ConnectSSH` deploys a small daemon to the remote host and `RemoteExecutionEnv` runs files, commands, terminals and watches through it. A separate module (`go get github.com/witsaba/go-pi/env`), with its own tags (`env/vX.Y.Z`). The daemon is ported to Go as well (`env/daemon`, `env/cmd/pi-env`), and its builds for eight platforms are embedded, so nothing needs Node or Rust on either end. |
 
 Alongside those, [`difftest/`](difftest/) is the differential harness: for
@@ -52,6 +53,10 @@ pi -c "and now add tests"                   # continue the most recent session
 pi models claude                            # list catalog models matching "claude"
 pi sessions                                 # list saved sessions for this directory
 ```
+
+MCP servers are configured in `mcp.json` (`~/.pi/agent/mcp.json`, or a project's
+`.pi/mcp.json` with `--trust-project`) and their tools reach the model as
+`mcp__<server>__<tool>` — see [docs/mcp.md](docs/mcp.md).
 
 Sessions are persisted as append-only JSONL under `~/.pi/agent/sessions/--<cwd>--/`,
 matching pi's on-disk format (`-c`/`--continue` resumes the latest; `--resume PATH`
@@ -193,7 +198,9 @@ that drives it, the extensions runtime, and the wire APIs whose transport or cre
 Go cannot reach without a third-party dependency (AWS Bedrock's SigV4 + eventstream framing,
 OpenAI Codex's WebSocket + zstd). OAuth token acquisition, Azure's Responses API (its Chat
 Completions deployments are served) and the Mistral/Vertex/Radius adapters are in scope and
-queued — see `docs/UPSTREAM.md`. The architecture leaves clean seams
+queued — see `docs/UPSTREAM.md`. MCP is ported as the stdio-and-tools subset
+([docs/mcp.md](docs/mcp.md)); remote servers, MCP OAuth, resources and prompts are not.
+The architecture leaves clean seams
 for all of these: providers register through `ai.RegisterApiProvider`, tools are plain
 `agent.AgentTool` values, and the agent loop is provider- and tool-agnostic.
 

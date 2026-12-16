@@ -21,6 +21,17 @@ import (
 var allowedModules = map[string]string{
 	"golang.org/x/image": "BMP/WebP decoder registration (coding/imageresize.go)",
 	"golang.org/x/text":  "collation and Unicode normalization (coding/tools.go, coding/editmatch.go), and JavaScript's toLowerCase (internal/jstext/lower.go)",
+	// The MCP bridge (mcp/bridge.go) speaks the protocol through the official
+	// Go MCP SDK. Owner ruling 2026-09-29 in docs/UPSTREAM.md (E2).
+	"github.com/modelcontextprotocol/go-sdk": "MCP client: JSON-RPC over stdio, the initialize handshake, tools/list and tools/call, protocol-version negotiation (mcp/bridge.go)",
+	"github.com/google/jsonschema-go":        "JSON Schema for the MCP tools' input schemas (transitive, via the MCP SDK)",
+	"github.com/segmentio/encoding":          "JSON codec used by the MCP SDK's transport (transitive, via the MCP SDK)",
+	"github.com/segmentio/asm":               "assembly fast paths of segmentio/encoding (transitive, via the MCP SDK)",
+	"github.com/yosida95/uritemplate/v3":     "URI templates for MCP resource URIs (transitive, via the MCP SDK)",
+	"golang.org/x/oauth2":                    "OAuth2 client used by the MCP SDK's credential chain (transitive, via the MCP SDK)",
+	"golang.org/x/sync":                      "errgroup used by the MCP SDK (transitive, via the MCP SDK)",
+	"golang.org/x/sys":                       "syscall wrappers the MCP SDK's rate limiter needs (transitive, via the MCP SDK)",
+	"golang.org/x/time":                      "rate limiter used by the MCP SDK (transitive, via the MCP SDK)",
 }
 
 // ownModule is skipped by the allowlist check; its own packages are still
