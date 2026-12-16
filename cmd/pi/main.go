@@ -13,6 +13,8 @@
 //	    --system  override the system prompt
 //	-C, --cwd     working directory (default: current directory)
 //	    --think   reasoning level: off|minimal|low|medium|high|xhigh
+//	    --no-mcp  do not start the MCP servers the configuration names
+//	    --trust-project  trust the current project (read its mcp.json)
 package main
 
 import (
@@ -26,6 +28,7 @@ import (
 	"github.com/witsaba/go-pi/agent"
 	"github.com/witsaba/go-pi/ai"
 	"github.com/witsaba/go-pi/coding"
+	"github.com/witsaba/go-pi/mcp"
 )
 
 // requireProviderAuth refuses a provider whose auth is not configured, as pi's
@@ -56,7 +59,7 @@ func requireProviderAuth(provider string) error {
 // newSession builds the CLI's session. It holds no key, and has no model
 // runtime of its own: each request resolves its auth through compat (see
 // requireProviderAuth).
-func newSession(model *ai.Model, cwd, system, think string) (*coding.Session, error) {
+func newSession(model *ai.Model, cwd, system, think string, extraTools []agent.AgentTool) (*coding.Session, error) {
 	return coding.NewSession(coding.SessionOptions{
 		Model:         model,
 		Cwd:           cwd,
@@ -64,7 +67,54 @@ func newSession(model *ai.Model, cwd, system, think string) (*coding.Session, er
 		ThinkingLevel: agent.ThinkingLevel(think),
 		// pi enables compaction by default (settings compaction.enabled ?? true).
 		Compaction: coding.DefaultCompactionSettings(),
+		// The MCP servers' tools are custom tools: they join the built-in
+		// set and are declared to the model like any other.
+		CustomTools: extraTools,
 	})
+}
+
+// mcpStartup is what the MCP bridge contributed to the session.
+type mcpStartup struct {
+	// bridge holds the connected servers; it is nil when MCP is disabled or
+	// when no server was configured.
+	bridge *mcp.Bridge
+	// tools are the tools the connected servers expose.
+	tools []agent.AgentTool
+	// servers are the names of the connected servers.
+	servers []string
+	// notes report what could not be used.
+	notes []string
+}
+
+// startMCP reads the MCP configuration for the session and connects to the
+// servers it names. A configuration that cannot be read, or a server that
+// cannot be started, is reported as a note: the session still starts, with
+// the tools of the servers that did connect.
+func startMCP(ctx context.Context, cwd string, trustProject, disabled bool) mcpStartup {
+	if disabled {
+		return mcpStartup{}
+	}
+	cfg, err := mcp.DefaultLoader(cwd, trustProject).Load()
+	if err != nil {
+		return mcpStartup{notes: []string{err.Error()}}
+	}
+	var startup mcpStartup
+	for _, d := range cfg.Diagnostics {
+		startup.notes = append(startup.notes, d.String())
+	}
+	if len(cfg.Servers) == 0 {
+		return startup
+	}
+	bridge := mcp.Connect(ctx, cfg, mcp.Options{WorkDir: cwd})
+	startup.bridge = bridge
+	for _, d := range bridge.Diagnostics {
+		startup.notes = append(startup.notes, d.String())
+	}
+	for _, srv := range bridge.Servers {
+		startup.servers = append(startup.servers, srv.Name)
+	}
+	startup.tools = bridge.Tools()
+	return startup
 }
 
 func main() {
@@ -78,47 +128,23 @@ func main() {
 		return
 	}
 
-	var modelSpec, system, cwd, think, resumePath string
-	var printMode, continueLatest bool
-	var promptParts []string
-
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		next := func() string {
-			if i+1 < len(args) {
-				i++
-				return args[i]
-			}
-			return ""
-		}
-		switch {
-		case a == "-m" || a == "--model":
-			modelSpec = next()
-		case strings.HasPrefix(a, "--model="):
-			modelSpec = strings.TrimPrefix(a, "--model=")
-		case a == "-p" || a == "--print":
-			printMode = true
-		case a == "--system":
-			system = next()
-		case a == "-C" || a == "--cwd":
-			cwd = next()
-		case a == "--think":
-			think = next()
-		case a == "-c" || a == "--continue":
-			continueLatest = true
-		case a == "--resume":
-			resumePath = next()
-		case a == "-h" || a == "--help":
-			usage()
-			return
-		default:
-			promptParts = append(promptParts, a)
-		}
+	opts := parseArgs(args)
+	if opts.help {
+		usage()
+		return
 	}
+	modelSpec, system, cwd, think, resumePath := opts.modelSpec, opts.system, opts.cwd, opts.think, opts.resumePath
+	printMode, continueLatest := opts.printMode, opts.continueLatest
+	promptParts := opts.promptParts
 
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
+
+	// The signal-aware context starts before the session: the MCP servers it
+	// starts live as long as the session does.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 
 	// Load the resumed session (if any) before resolving the model so the
 	// session's saved model/thinking level can be restored (pi createAgentSession
@@ -178,7 +204,15 @@ func main() {
 		think = resumeBranch.ThinkingLevel
 	}
 
-	sess, err := newSession(model, cwd, system, think)
+	startup := startMCP(ctx, cwd, opts.trustProject, opts.noMCP)
+	for _, note := range startup.notes {
+		fmt.Fprintf(os.Stderr, "\033[33mWarning: %s\033[0m\n", note)
+	}
+	if startup.bridge != nil {
+		defer startup.bridge.Close()
+	}
+
+	sess, err := newSession(model, cwd, system, think, startup.tools)
 	if err != nil {
 		fatal(err)
 	}
@@ -197,9 +231,6 @@ func main() {
 		}
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-
 	prompt := strings.Join(promptParts, " ")
 	if prompt != "" || printMode {
 		if prompt == "" {
@@ -214,7 +245,68 @@ func main() {
 		return
 	}
 
-	interactive(ctx, sess, model)
+	interactive(ctx, sess, model, startup)
+}
+
+// cliOptions are the command line options the CLI understands.
+type cliOptions struct {
+	modelSpec      string
+	system         string
+	cwd            string
+	think          string
+	resumePath     string
+	printMode      bool
+	continueLatest bool
+	// noMCP disables the MCP servers the configuration asks for.
+	noMCP bool
+	// trustProject allows the project's own mcp.json to be read.
+	trustProject bool
+	help         bool
+	promptParts  []string
+}
+
+// parseArgs reads the CLI's flags. An unknown flag is part of the prompt,
+// like pi's.
+func parseArgs(args []string) cliOptions {
+	var opts cliOptions
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		next := func() string {
+			if i+1 < len(args) {
+				i++
+				return args[i]
+			}
+			return ""
+		}
+		switch {
+		case a == "-m" || a == "--model":
+			opts.modelSpec = next()
+		case strings.HasPrefix(a, "--model="):
+			opts.modelSpec = strings.TrimPrefix(a, "--model=")
+		case a == "-p" || a == "--print":
+			opts.printMode = true
+		case a == "--system":
+			opts.system = next()
+		case a == "-C" || a == "--cwd":
+			opts.cwd = next()
+		case a == "--think":
+			opts.think = next()
+		case a == "-c" || a == "--continue":
+			opts.continueLatest = true
+		case a == "--resume":
+			opts.resumePath = next()
+		case a == "--no-mcp":
+			opts.noMCP = true
+		case a == "--trust-project":
+			opts.trustProject = true
+		case a == "-h" || a == "--help":
+			opts.help = true
+			return opts
+		default:
+			opts.promptParts = append(opts.promptParts, a)
+		}
+	}
+	return opts
 }
 
 // resume continues sess from the session file at path, whose active branch is
@@ -237,8 +329,12 @@ func resume(sess *coding.Session, path string, branch coding.BranchProjection, h
 	return rec
 }
 
-func interactive(ctx context.Context, sess *coding.Session, model *ai.Model) {
-	fmt.Printf("\033[1mpi\033[0m (go) · %s/%s · cwd %s\n", model.Provider, model.ID, sess.Cwd)
+func interactive(ctx context.Context, sess *coding.Session, model *ai.Model, startup mcpStartup) {
+	banner := fmt.Sprintf("\033[1mpi\033[0m (go) · %s/%s · cwd %s", model.Provider, model.ID, sess.Cwd)
+	if len(startup.servers) > 0 {
+		banner += " · mcp: " + strings.Join(startup.servers, ", ")
+	}
+	fmt.Println(banner)
 	fmt.Println("Type your message. /help for commands, Ctrl-D or /quit to exit.")
 	reader := bufio.NewReader(os.Stdin)
 	for {
@@ -384,6 +480,8 @@ Flags:
       --system TEXT  override the system prompt
   -C, --cwd DIR      working directory (default: current)
       --think LEVEL  reasoning: off|minimal|low|medium|high|xhigh
+      --no-mcp       do not start the MCP servers the configuration names
+      --trust-project  trust this project, so its mcp.json is read
   -h, --help         show this help
 `)
 }
