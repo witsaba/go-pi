@@ -36,6 +36,20 @@ func TestMain(m *testing.M) {
 func serveHelper() error {
 	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "helper", Version: "1.0.0"}, nil)
 
+	if os.Getenv(helperSlowListEnv) != "" {
+		// A server that completes the handshake and then never answers
+		// tools/list.
+		srv.AddReceivingMiddleware(func(next mcpsdk.MethodHandler) mcpsdk.MethodHandler {
+			return func(ctx context.Context, method string, req mcpsdk.Request) (mcpsdk.Result, error) {
+				if method == "tools/list" {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return next(ctx, method, req)
+			}
+		})
+	}
+
 	srv.AddTool(&mcpsdk.Tool{
 		Name:        "echo",
 		Description: "echo the text back",
@@ -433,3 +447,39 @@ func TestBridgeSkipsDuplicateToolNames(t *testing.T) {
 // toolNamePattern is the character set and length a provider accepts in a
 // tool name.
 var toolNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+// helperSlowListEnv makes the helper server never answer tools/list, so the
+// bridge's discovery deadline is what ends the wait.
+const helperSlowListEnv = "GO_PI_MCP_HELPER_SLOW_LIST"
+
+// TestBridgeBoundsToolDiscovery covers a server that completes the initialize
+// handshake and then never answers tools/list: discovery must end at its
+// deadline instead of blocking the session's startup forever.
+func TestBridgeBoundsToolDiscovery(t *testing.T) {
+	cfg := Config{Servers: map[string]ServerConfig{
+		"slow": {
+			Command: os.Args[0],
+			Env: map[string]string{
+				helperEnv:         "1",
+				helperSlowListEnv: "1",
+			},
+		},
+	}}
+	start := time.Now()
+	bridge := Connect(context.Background(), cfg, Options{ConnectTimeout: 500 * time.Millisecond})
+	defer bridge.Close()
+	elapsed := time.Since(start)
+
+	if elapsed > 8*time.Second {
+		t.Fatalf("Connect took %s, want it to stop at the discovery deadline", elapsed)
+	}
+	if len(bridge.Servers) != 0 {
+		t.Errorf("servers = %d, want none: the server never listed its tools", len(bridge.Servers))
+	}
+	if len(bridge.Diagnostics) != 1 {
+		t.Fatalf("diagnostics = %v, want one for the slow server", bridge.Diagnostics)
+	}
+	if !strings.Contains(bridge.Diagnostics[0].Message, "list tools") {
+		t.Errorf("diagnostic = %q, want it to mention tool listing", bridge.Diagnostics[0].Message)
+	}
+}

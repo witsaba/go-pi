@@ -250,7 +250,12 @@ func connectServer(parent context.Context, name string, sc ServerConfig, opts Op
 		return nil, fmt.Errorf("connect: timed out after %s%s", opts.connectTimeout(), stderrSuffix(stderr))
 	}
 
-	tools, err := listTools(srvCtx, session)
+	// Tool discovery gets its own deadline: the connect timeout covers the
+	// handshake, and a server that completes it and then never answers
+	// tools/list must not block the session's startup forever.
+	listCtx, listCancel := context.WithTimeout(srvCtx, opts.connectTimeout())
+	tools, err := listTools(listCtx, session)
+	listCancel()
 	if err != nil {
 		srvCancel()
 		return nil, fmt.Errorf("list tools: %w%s", err, stderrSuffix(stderr))
@@ -277,21 +282,28 @@ func listTools(ctx context.Context, session *mcpsdk.ClientSession) ([]*mcpsdk.To
 	})
 }
 
+// maxToolPages bounds how many pages of a paginated tool list are followed,
+// so a server that keeps inventing new cursors cannot make discovery run on.
+const maxToolPages = 1000
+
 // listAllTools collects every page of a paginated list.
 //
 // A server that keeps handing back the same cursor would otherwise be followed
 // forever, keeping the session from ever starting, so a repeated cursor ends
-// the listing with an error.
+// the listing with an error; so does running past maxToolPages.
 func listAllTools(list func(cursor string) (tools []*mcpsdk.Tool, next string, err error)) ([]*mcpsdk.Tool, error) {
 	var tools []*mcpsdk.Tool
 	var cursor string
 	seen := map[string]bool{}
-	for {
-		page, next, err := list(cursor)
+	for page := 0; ; page++ {
+		if page >= maxToolPages {
+			return nil, fmt.Errorf("the server's tool list has more than %d pages", maxToolPages)
+		}
+		items, next, err := list(cursor)
 		if err != nil {
 			return nil, err
 		}
-		tools = append(tools, page...)
+		tools = append(tools, items...)
 		if next == "" {
 			return tools, nil
 		}
