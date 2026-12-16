@@ -34,8 +34,37 @@ module path, so they cannot install the fork.
 | Version | Date | Commit | Upstream pin | npm catalog | Headline |
 |---|---|---|---|---|---|
 | [`v1.11.39`](#v11139) | 2026-12-14 | `85a6d8c` | `9a1e8eb23` | pi-ai 1.10.0 | The fork's own module path: root `github.com/witsaba/go-pi` and `env` `github.com/witsaba/go-pi/env` — every import, all three `go.mod` files, the embedded pi-env daemons, the release automation and the docs re-pointed. First tag under the fork's path; the inherited `sky-valley/pi` tags cannot install it. Tags `v1.11.39` and `env/v1.11.39` |
+| [`v1.11.40`](#v11140) | 2026-12-14 | `71c4fc8` | `9a1e8eb23` | pi-ai 1.10.0 | The MCP bridge: stdio MCP servers, their tools exposed as `mcp__<server>__<tool>`, configured from `mcp.json`, on the official Go MCP SDK. Tags `v1.11.40` and `env/v1.11.40` |
 
 ## Notes
+
+### v1.11.40
+MCP support arrives as the stdio-and-tools subset of upstream scope row 21. A
+configured MCP server is started over stdio with the session and its tools reach
+the model as `mcp__<server>__<tool>`.
+
+Across the release:
+- **`mcp.json` configuration**: global `~/.pi/agent/mcp.json` and a trusted
+  project's `.pi/mcp.json` (or `.mcp.json`). A project file is read only when
+  the project is trusted; a `url` or non-`stdio` entry is reported and skipped.
+- **A stdio bridge on the official Go MCP SDK**
+  (`github.com/modelcontextprotocol/go-sdk v1.9.1`): tool discovery under a
+  deadline with a pagination guard, tool names sanitized and bounded, input
+  schemas validated to be object schemas, per-call deadline, content mapping.
+- **New flags**: `pi --no-mcp` skips the configured servers;
+  `pi --trust-project` is the explicit signal that a repository's `mcp.json`
+  may be read.
+- **Dependency**: the fork's first third-party runtime dependency. The repo's
+  gate (`internal/policy/deps_test.go`) enforces the allowlist, so the E2 ruling
+  is recorded in `docs/UPSTREAM.md` and the nine modules of the SDK graph are
+  named there with their reasons. Pure Go, no cgo.
+- **Docs**: new `docs/mcp.md`; README gains the package row and a usage note.
+
+Not in this release: remote (streamable HTTP) servers, MCP OAuth, MCP resources
+and MCP prompts. Upstream scope row 21 stays open for them.
+
+Upstream is unchanged: the pin is still `9a1e8eb23` and the catalog is still
+pi-ai 1.10.0 (1,693 models across 44 providers).
 
 ### v1.11.39
 The fork's first release under its own module path. This repository is
