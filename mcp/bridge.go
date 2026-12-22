@@ -213,7 +213,12 @@ func connectServer(parent context.Context, name string, sc ServerConfig, opts Op
 	srvCtx, srvCancel := context.WithCancel(parent)
 
 	cmd := exec.CommandContext(srvCtx, sc.Command, sc.Args...)
-	cmd.Env = serverEnv(opts.Env, sc.Env)
+	env, err := resolveEnvValues(srvCtx, sc.Env, opts)
+	if err != nil {
+		srvCancel()
+		return nil, err
+	}
+	cmd.Env = serverEnv(opts.Env, env)
 	cmd.Dir = sc.Cwd
 	if cmd.Dir == "" {
 		cmd.Dir = opts.WorkDir

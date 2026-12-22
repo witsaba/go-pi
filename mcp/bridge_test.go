@@ -285,6 +285,55 @@ func TestBridgeKeepsWorkingServersWhenOneFails(t *testing.T) {
 	}
 }
 
+// TestBridgeResolvesEnvValues covers $VAR / ${VAR} references in a server's
+// env: a resolvable value reaches the process, an unresolvable one skips the
+// server with a diagnostic naming the variable (never a resolved value).
+func TestBridgeResolvesEnvValues(t *testing.T) {
+	opts := Options{
+		ConnectTimeout: 30 * time.Second,
+		Env:            append(os.Environ(), "GO_PI_MCP_HELPER_VALUE=1"),
+	}
+	cfg := Config{Servers: map[string]ServerConfig{
+		"helper": {
+			Command: os.Args[0],
+			Env:     map[string]string{helperEnv: "$GO_PI_MCP_HELPER_VALUE"},
+		},
+	}}
+	bridge := Connect(context.Background(), cfg, opts)
+	defer bridge.Close()
+	if len(bridge.Diagnostics) != 0 {
+		t.Fatalf("diagnostics = %v, want none", bridge.Diagnostics)
+	}
+	if len(bridge.Servers) != 1 {
+		t.Fatalf("servers = %d, want the helper to connect with the resolved env", len(bridge.Servers))
+	}
+}
+
+func TestBridgeReportsAnUnresolvedEnvValue(t *testing.T) {
+	cfg := Config{Servers: map[string]ServerConfig{
+		"unresolved": {
+			Command: os.Args[0],
+			Env: map[string]string{
+				helperEnv: "1",
+				"TOKEN":   "${GO_PI_MCP_TEST_MISSING_VAR}",
+			},
+		},
+	}}
+	bridge := Connect(context.Background(), cfg, Options{ConnectTimeout: 10 * time.Second})
+	defer bridge.Close()
+
+	if len(bridge.Servers) != 0 {
+		t.Errorf("servers = %d, want none", len(bridge.Servers))
+	}
+	if len(bridge.Diagnostics) != 1 {
+		t.Fatalf("diagnostics = %v, want one", bridge.Diagnostics)
+	}
+	want := `Failed to resolve env "TOKEN" from environment variable: GO_PI_MCP_TEST_MISSING_VAR`
+	if !strings.Contains(bridge.Diagnostics[0].Message, want) {
+		t.Errorf("diagnostic = %q, want it to contain %q", bridge.Diagnostics[0].Message, want)
+	}
+}
+
 // TestListAllToolsStopsOnARepeatedCursor covers a server that hands back the
 // same pagination cursor forever: discovery must end with an error instead of
 // looping and keeping the session from ever starting.
