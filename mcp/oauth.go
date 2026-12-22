@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
@@ -20,6 +21,28 @@ import (
 // the user to finish the redirect before the connect gives up.
 const oauthCallbackTimeout = 5 * time.Minute
 
+// oauthInteraction records whether an interactive authorization is in
+// progress, so the handshake deadline can give the user's sign-in its own
+// budget instead of the network connect timeout.
+type oauthInteraction struct {
+	active atomic.Bool
+}
+
+func (i *oauthInteraction) begin() {
+	if i != nil {
+		i.active.Store(true)
+	}
+}
+
+func (i *oauthInteraction) end() {
+	if i != nil {
+		i.active.Store(false)
+	}
+}
+
+// Active reports whether a sign-in is waiting for the user.
+func (i *oauthInteraction) Active() bool { return i != nil && i.active.Load() }
+
 // newOAuthHandler builds the SDK's authorization-code handler for one
 // Streamable HTTP server.
 //
@@ -28,6 +51,12 @@ const oauthCallbackTimeout = 5 * time.Minute
 // disk. A new process therefore authorizes again.
 func newOAuthHandler(ctx context.Context, sc ServerConfig, opts Options) (*auth.AuthorizationCodeHandler, error) {
 	oauth := sc.OAuth
+	// The https-or-loopback rule is enforced here rather than only in the
+	// config loader: a Config built programmatically and passed to Connect
+	// must not send bearer credentials over plain HTTP to a remote host.
+	if u, err := url.Parse(sc.URL); err != nil || !secureForOAuth(u) {
+		return nil, errors.New("oauth requires an https URL, or http on localhost, 127.0.0.1 or [::1]")
+	}
 	if oauth != nil && oauth.AuthServerMetadataURL != "" {
 		// The pinned SDK's AuthorizationCodeHandlerConfig has no field for an
 		// authorization-server metadata URL override, and discovery is not
@@ -67,6 +96,7 @@ func newOAuthHandler(ctx context.Context, sc ServerConfig, opts Options) (*auth.
 			redirectURL: redirectURL,
 			listener:    listener,
 			out:         opts.OAuthPrompt,
+			interaction: opts.oauth,
 		}).Fetch,
 		// The handler keeps tokens in memory, including the refresh token the
 		// authorization server may issue, so advertise refresh-token use to
@@ -199,10 +229,14 @@ type oauthCallbackFetcher struct {
 	listener net.Listener
 	// out receives the authorization URL. Nil means os.Stderr.
 	out io.Writer
+	// interaction marks the time the fetcher waits for the user.
+	interaction *oauthInteraction
 }
 
 // Fetch implements auth.AuthorizationCodeFetcher.
 func (f *oauthCallbackFetcher) Fetch(ctx context.Context, args *auth.AuthorizationArgs) (*auth.AuthorizationResult, error) {
+	f.interaction.begin()
+	defer f.interaction.end()
 	out := f.out
 	if out == nil {
 		out = os.Stderr

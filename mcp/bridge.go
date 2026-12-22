@@ -56,6 +56,10 @@ type Options struct {
 	// OAuthPrompt receives the authorization URL when a remote server needs
 	// OAuth. Zero means os.Stderr.
 	OAuthPrompt io.Writer
+	// oauth records whether an interactive authorization is in progress for
+	// the connect in progress, so the handshake deadline can give the user's
+	// sign-in its own budget. Connect sets it per call.
+	oauth *oauthInteraction
 }
 
 func (o Options) connectTimeout() time.Duration {
@@ -92,6 +96,7 @@ type Bridge struct {
 func Connect(ctx context.Context, cfg Config, opts Options) *Bridge {
 	bridgeCtx, cancel := context.WithCancel(ctx)
 	b := &Bridge{cancel: cancel}
+	opts.oauth = &oauthInteraction{}
 	for _, name := range sortedKeys(cfg.Servers) {
 		srv, err := connectServer(bridgeCtx, name, cfg.Servers[name], opts)
 		if err != nil {
@@ -236,20 +241,33 @@ func connectServer(parent context.Context, name string, sc ServerConfig, opts Op
 	}()
 
 	var session *mcpsdk.ClientSession
-	timeout := handshakeTimeout(sc, opts)
-	select {
-	case res := <-done:
-		if res.err != nil {
+	timeout := opts.connectTimeout()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+wait:
+	for {
+		select {
+		case res := <-done:
+			if res.err != nil {
+				srvCancel()
+				return nil, fmt.Errorf("connect: %w%s", res.err, stderrSuffix(stderr))
+			}
+			session = res.session
+			break wait
+		case <-timer.C:
+			if opts.oauth.Active() {
+				// The handshake is waiting for the user to finish an OAuth
+				// sign-in: that interactive wait has its own budget and must
+				// not be cut off by the network connect timeout.
+				timer.Reset(oauthCallbackTimeout + time.Minute)
+				continue
+			}
+			// Stop the process; the pending connect then fails and its goroutine
+			// returns.
 			srvCancel()
-			return nil, fmt.Errorf("connect: %w%s", res.err, stderrSuffix(stderr))
+			<-done
+			return nil, fmt.Errorf("connect: timed out after %s%s", timeout, stderrSuffix(stderr))
 		}
-		session = res.session
-	case <-time.After(timeout):
-		// Stop the process; the pending connect then fails and its goroutine
-		// returns.
-		srvCancel()
-		<-done
-		return nil, fmt.Errorf("connect: timed out after %s%s", timeout, stderrSuffix(stderr))
 	}
 
 	// Tool discovery gets its own deadline: the connect timeout covers the
@@ -343,18 +361,6 @@ func (h headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		clone.Header.Set(k, v)
 	}
 	return base.RoundTrip(clone)
-}
-
-// handshakeTimeout bounds one server's handshake. The handshake of an OAuth
-// server includes the interactive authorization, so it is bounded by the
-// callback wait (plus a margin) rather than by the connect timeout: a
-// fifteen-second default must not cancel the user's browser sign-in.
-func handshakeTimeout(sc ServerConfig, opts Options) time.Duration {
-	timeout := opts.connectTimeout()
-	if isHTTPConfig(sc) && usesOAuth(sc) && timeout < oauthCallbackTimeout+time.Minute {
-		return oauthCallbackTimeout + time.Minute
-	}
-	return timeout
 }
 
 // listTools asks the server for every tool it exposes, following the

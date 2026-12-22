@@ -134,19 +134,45 @@ func TestOAuthCallbackRedirect(t *testing.T) {
 	})
 }
 
-// TestOAuthHandshakeBudget covers the connect budget of an OAuth server: the
-// interactive authorization must not be cut short by the default connect
-// timeout, while stdio and header-only servers keep it.
-func TestOAuthHandshakeBudget(t *testing.T) {
-	if got := handshakeTimeout(ServerConfig{Command: "x"}, Options{}); got != DefaultConnectTimeout {
-		t.Errorf("stdio handshake timeout = %s, want %s", got, DefaultConnectTimeout)
+func TestOAuthRejectsPlainHTTPRemoteEndpoint(t *testing.T) {
+	b := Connect(context.Background(), Config{Servers: map[string]ServerConfig{
+		"remote": {URL: "http://example.com/mcp"},
+	}}, Options{ConnectTimeout: 2 * time.Second})
+	defer b.Close()
+	if len(b.Servers) != 0 || len(b.Diagnostics) != 1 || !strings.Contains(b.Diagnostics[0].Message, "oauth requires an https URL") {
+		t.Fatalf("servers=%d diagnostics=%v, want the oauth https/loopback diagnostic", len(b.Servers), b.Diagnostics)
 	}
-	if got := handshakeTimeout(ServerConfig{URL: "https://example.com/mcp"}, Options{}); got < oauthCallbackTimeout {
-		t.Errorf("oauth handshake timeout = %s, want at least %s", got, oauthCallbackTimeout)
+}
+
+func TestOAuthServerKeepsTheConnectTimeoutForNetworkSetup(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	withHeader := ServerConfig{URL: "https://example.com/mcp", Headers: map[string]string{"Authorization": "Bearer t"}}
-	if got := handshakeTimeout(withHeader, Options{}); got != DefaultConnectTimeout {
-		t.Errorf("header-auth handshake timeout = %s, want %s", got, DefaultConnectTimeout)
+	defer ln.Close()
+	go func() {
+		var conns []net.Conn
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				for _, c := range conns {
+					c.Close()
+				}
+				return
+			}
+			conns = append(conns, c)
+		}
+	}()
+	start := time.Now()
+	b := Connect(context.Background(), Config{Servers: map[string]ServerConfig{
+		"stall": {URL: "http://" + ln.Addr().String() + "/mcp"},
+	}}, Options{ConnectTimeout: 400 * time.Millisecond})
+	defer b.Close()
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("Connect took %s, want it bounded by the connect timeout", elapsed)
+	}
+	if len(b.Servers) != 0 || len(b.Diagnostics) != 1 || !strings.Contains(b.Diagnostics[0].Message, "timed out") {
+		t.Fatalf("servers=%d diagnostics=%v, want one timeout diagnostic", len(b.Servers), b.Diagnostics)
 	}
 }
 
