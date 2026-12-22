@@ -134,6 +134,24 @@ func TestOAuthCallbackRedirect(t *testing.T) {
 	})
 }
 
+// TestAwaitHandshakePausesTheNetworkDeadline covers R4-001's regression: a
+// sign-in longer than the connect timeout must not consume the network budget,
+// and the post-sign-in network work gets a fresh budget.
+func TestAwaitHandshakePausesTheNetworkDeadline(t *testing.T) {
+	interaction := newOAuthInteraction()
+	done := make(chan connectResult, 1)
+	go func() {
+		interaction.begin()
+		time.Sleep(600 * time.Millisecond)
+		interaction.end()
+		time.Sleep(80 * time.Millisecond)
+		done <- connectResult{}
+	}()
+	if _, timedOut := awaitHandshake(done, 200*time.Millisecond, interaction); timedOut {
+		t.Fatal("timed out although the network deadline is paused during the sign-in")
+	}
+}
+
 func TestOAuthRejectsPlainHTTPRemoteEndpoint(t *testing.T) {
 	b := Connect(context.Background(), Config{Servers: map[string]ServerConfig{
 		"remote": {URL: "http://example.com/mcp"},

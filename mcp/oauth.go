@@ -26,22 +26,47 @@ const oauthCallbackTimeout = 5 * time.Minute
 // budget instead of the network connect timeout.
 type oauthInteraction struct {
 	active atomic.Bool
+	// events signals a sign-in starting or ending, so the handshake wait can
+	// pause and resume its network deadline. Buffered so a begin/end pair
+	// never blocks the fetcher.
+	events chan struct{}
+}
+
+func newOAuthInteraction() *oauthInteraction {
+	return &oauthInteraction{events: make(chan struct{}, 2)}
 }
 
 func (i *oauthInteraction) begin() {
 	if i != nil {
 		i.active.Store(true)
+		i.signal()
 	}
 }
 
 func (i *oauthInteraction) end() {
 	if i != nil {
 		i.active.Store(false)
+		i.signal()
 	}
+}
+
+// Events reports sign-in state changes; nil when there is no interaction.
+func (i *oauthInteraction) Events() <-chan struct{} {
+	if i == nil {
+		return nil
+	}
+	return i.events
 }
 
 // Active reports whether a sign-in is waiting for the user.
 func (i *oauthInteraction) Active() bool { return i != nil && i.active.Load() }
+
+func (i *oauthInteraction) signal() {
+	select {
+	case i.events <- struct{}{}:
+	default:
+	}
+}
 
 // newOAuthHandler builds the SDK's authorization-code handler for one
 // Streamable HTTP server.

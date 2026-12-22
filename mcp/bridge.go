@@ -96,7 +96,7 @@ type Bridge struct {
 func Connect(ctx context.Context, cfg Config, opts Options) *Bridge {
 	bridgeCtx, cancel := context.WithCancel(ctx)
 	b := &Bridge{cancel: cancel}
-	opts.oauth = &oauthInteraction{}
+	opts.oauth = newOAuthInteraction()
 	for _, name := range sortedKeys(cfg.Servers) {
 		srv, err := connectServer(bridgeCtx, name, cfg.Servers[name], opts)
 		if err != nil {
@@ -230,45 +230,25 @@ func connectServer(parent context.Context, name string, sc ServerConfig, opts Op
 	}
 	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: ClientName, Version: ClientVersion}, nil)
 
-	type connectResult struct {
-		session *mcpsdk.ClientSession
-		err     error
-	}
 	done := make(chan connectResult, 1)
 	go func() {
 		session, err := client.Connect(srvCtx, transport, nil)
 		done <- connectResult{session: session, err: err}
 	}()
 
-	var session *mcpsdk.ClientSession
-	timeout := opts.connectTimeout()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-wait:
-	for {
-		select {
-		case res := <-done:
-			if res.err != nil {
-				srvCancel()
-				return nil, fmt.Errorf("connect: %w%s", res.err, stderrSuffix(stderr))
-			}
-			session = res.session
-			break wait
-		case <-timer.C:
-			if opts.oauth.Active() {
-				// The handshake is waiting for the user to finish an OAuth
-				// sign-in: that interactive wait has its own budget and must
-				// not be cut off by the network connect timeout.
-				timer.Reset(oauthCallbackTimeout + time.Minute)
-				continue
-			}
-			// Stop the process; the pending connect then fails and its goroutine
-			// returns.
-			srvCancel()
-			<-done
-			return nil, fmt.Errorf("connect: timed out after %s%s", timeout, stderrSuffix(stderr))
-		}
+	res, timedOut := awaitHandshake(done, opts.connectTimeout(), opts.oauth)
+	if timedOut {
+		// Stop the process; the pending connect then fails and its goroutine
+		// returns.
+		srvCancel()
+		<-done
+		return nil, fmt.Errorf("connect: timed out after %s%s", opts.connectTimeout(), stderrSuffix(stderr))
 	}
+	if res.err != nil {
+		srvCancel()
+		return nil, fmt.Errorf("connect: %w%s", res.err, stderrSuffix(stderr))
+	}
+	session := res.session
 
 	// Tool discovery gets its own deadline: the connect timeout covers the
 	// handshake, and a server that completes it and then never answers
@@ -361,6 +341,44 @@ func (h headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		clone.Header.Set(k, v)
 	}
 	return base.RoundTrip(clone)
+}
+
+// connectResult is one server's handshake outcome.
+type connectResult struct {
+	session *mcpsdk.ClientSession
+	err     error
+}
+
+// awaitHandshake waits for a server handshake. The network wait is bounded by
+// timeout; while an OAuth sign-in waits for the user the deadline is paused
+// (the sign-in has the fetcher's own timeout), and when the sign-in ends the
+// remaining network work gets a fresh timeout budget. timedOut reports an
+// expired network budget.
+func awaitHandshake(done <-chan connectResult, timeout time.Duration, interaction *oauthInteraction) (connectResult, bool) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	events := interaction.Events()
+	for {
+		select {
+		case res := <-done:
+			return res, false
+		case <-events:
+			if interaction.Active() {
+				// The sign-in waits for the user: pause the network deadline
+				// instead of charging the sign-in against it.
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				continue
+			}
+			timer.Reset(timeout)
+		case <-timer.C:
+			return connectResult{}, true
+		}
+	}
 }
 
 // listTools asks the server for every tool it exposes, following the
