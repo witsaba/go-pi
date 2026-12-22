@@ -32,23 +32,11 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// serveHelper runs an MCP server with a few tools over stdio.
-func serveHelper() error {
+// newHelperServer builds the MCP server the tests expose: the echo, image,
+// broken and hang tools. It carries no transport, so a test can serve it over
+// stdio or Streamable HTTP.
+func newHelperServer() *mcpsdk.Server {
 	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "helper", Version: "1.0.0"}, nil)
-
-	if os.Getenv(helperSlowListEnv) != "" {
-		// A server that completes the handshake and then never answers
-		// tools/list.
-		srv.AddReceivingMiddleware(func(next mcpsdk.MethodHandler) mcpsdk.MethodHandler {
-			return func(ctx context.Context, method string, req mcpsdk.Request) (mcpsdk.Result, error) {
-				if method == "tools/list" {
-					<-ctx.Done()
-					return nil, ctx.Err()
-				}
-				return next(ctx, method, req)
-			}
-		})
-	}
 
 	srv.AddTool(&mcpsdk.Tool{
 		Name:        "echo",
@@ -105,6 +93,27 @@ func serveHelper() error {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	})
+
+	return srv
+}
+
+// serveHelper runs an MCP server with a few tools over stdio.
+func serveHelper() error {
+	srv := newHelperServer()
+
+	if os.Getenv(helperSlowListEnv) != "" {
+		// A server that completes the handshake and then never answers
+		// tools/list.
+		srv.AddReceivingMiddleware(func(next mcpsdk.MethodHandler) mcpsdk.MethodHandler {
+			return func(ctx context.Context, method string, req mcpsdk.Request) (mcpsdk.Result, error) {
+				if method == "tools/list" {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return next(ctx, method, req)
+			}
+		})
+	}
 
 	return srv.Run(context.Background(), &mcpsdk.StdioTransport{})
 }
@@ -282,6 +291,55 @@ func TestBridgeKeepsWorkingServersWhenOneFails(t *testing.T) {
 	}
 	if len(bridge.Tools()) == 0 {
 		t.Error("tools = none, want the helper's tools")
+	}
+}
+
+// TestBridgeResolvesEnvValues covers $VAR / ${VAR} references in a server's
+// env: a resolvable value reaches the process, an unresolvable one skips the
+// server with a diagnostic naming the variable (never a resolved value).
+func TestBridgeResolvesEnvValues(t *testing.T) {
+	opts := Options{
+		ConnectTimeout: 30 * time.Second,
+		Env:            append(os.Environ(), "GO_PI_MCP_HELPER_VALUE=1"),
+	}
+	cfg := Config{Servers: map[string]ServerConfig{
+		"helper": {
+			Command: os.Args[0],
+			Env:     map[string]string{helperEnv: "$GO_PI_MCP_HELPER_VALUE"},
+		},
+	}}
+	bridge := Connect(context.Background(), cfg, opts)
+	defer bridge.Close()
+	if len(bridge.Diagnostics) != 0 {
+		t.Fatalf("diagnostics = %v, want none", bridge.Diagnostics)
+	}
+	if len(bridge.Servers) != 1 {
+		t.Fatalf("servers = %d, want the helper to connect with the resolved env", len(bridge.Servers))
+	}
+}
+
+func TestBridgeReportsAnUnresolvedEnvValue(t *testing.T) {
+	cfg := Config{Servers: map[string]ServerConfig{
+		"unresolved": {
+			Command: os.Args[0],
+			Env: map[string]string{
+				helperEnv: "1",
+				"TOKEN":   "${GO_PI_MCP_TEST_MISSING_VAR}",
+			},
+		},
+	}}
+	bridge := Connect(context.Background(), cfg, Options{ConnectTimeout: 10 * time.Second})
+	defer bridge.Close()
+
+	if len(bridge.Servers) != 0 {
+		t.Errorf("servers = %d, want none", len(bridge.Servers))
+	}
+	if len(bridge.Diagnostics) != 1 {
+		t.Fatalf("diagnostics = %v, want one", bridge.Diagnostics)
+	}
+	want := `Failed to resolve env "TOKEN" from environment variable: GO_PI_MCP_TEST_MISSING_VAR`
+	if !strings.Contains(bridge.Diagnostics[0].Message, want) {
+		t.Errorf("diagnostic = %q, want it to contain %q", bridge.Diagnostics[0].Message, want)
 	}
 }
 

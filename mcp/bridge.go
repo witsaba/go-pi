@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -51,6 +53,13 @@ type Options struct {
 	// WorkDir is the working directory of the server processes that do not
 	// name one of their own.
 	WorkDir string
+	// OAuthPrompt receives the authorization URL when a remote server needs
+	// OAuth. Zero means os.Stderr.
+	OAuthPrompt io.Writer
+	// oauth records whether an interactive authorization is in progress for
+	// the connect in progress, so the handshake deadline can give the user's
+	// sign-in its own budget. Connect sets it per call.
+	oauth *oauthInteraction
 }
 
 func (o Options) connectTimeout() time.Duration {
@@ -78,7 +87,8 @@ type Bridge struct {
 	cancel context.CancelFunc
 }
 
-// Connect starts every server in cfg and connects to it over stdio.
+// Connect starts every server in cfg and connects to it over stdio or
+// Streamable HTTP.
 //
 // A server that fails to start is reported as a diagnostic and skipped: one
 // broken server must not cost the session its other servers. Connect returns
@@ -86,6 +96,7 @@ type Bridge struct {
 func Connect(ctx context.Context, cfg Config, opts Options) *Bridge {
 	bridgeCtx, cancel := context.WithCancel(ctx)
 	b := &Bridge{cancel: cancel}
+	opts.oauth = newOAuthInteraction()
 	for _, name := range sortedKeys(cfg.Servers) {
 		srv, err := connectServer(bridgeCtx, name, cfg.Servers[name], opts)
 		if err != nil {
@@ -209,46 +220,35 @@ func truncateName(name string, limit int) string {
 func connectServer(parent context.Context, name string, sc ServerConfig, opts Options) (*Server, error) {
 	// The server's context outlives the handshake: the SDK ties the session
 	// to the context it was connected with, so the same context owns the
-	// process and the session.
+	// process (or the HTTP session) and the session.
 	srvCtx, srvCancel := context.WithCancel(parent)
 
-	cmd := exec.CommandContext(srvCtx, sc.Command, sc.Args...)
-	cmd.Env = serverEnv(opts.Env, sc.Env)
-	cmd.Dir = sc.Cwd
-	if cmd.Dir == "" {
-		cmd.Dir = opts.WorkDir
+	transport, stderr, err := serverTransport(srvCtx, sc, opts)
+	if err != nil {
+		srvCancel()
+		return nil, err
 	}
-	stderr := &boundedBuffer{limit: stderrLimit}
-	cmd.Stderr = stderr
-
-	transport := &mcpsdk.CommandTransport{Command: cmd}
 	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: ClientName, Version: ClientVersion}, nil)
 
-	type connectResult struct {
-		session *mcpsdk.ClientSession
-		err     error
-	}
 	done := make(chan connectResult, 1)
 	go func() {
 		session, err := client.Connect(srvCtx, transport, nil)
 		done <- connectResult{session: session, err: err}
 	}()
 
-	var session *mcpsdk.ClientSession
-	select {
-	case res := <-done:
-		if res.err != nil {
-			srvCancel()
-			return nil, fmt.Errorf("connect: %w%s", res.err, stderrSuffix(stderr))
-		}
-		session = res.session
-	case <-time.After(opts.connectTimeout()):
+	res, timedOut := awaitHandshake(done, opts.connectTimeout(), opts.oauth)
+	if timedOut {
 		// Stop the process; the pending connect then fails and its goroutine
 		// returns.
 		srvCancel()
 		<-done
 		return nil, fmt.Errorf("connect: timed out after %s%s", opts.connectTimeout(), stderrSuffix(stderr))
 	}
+	if res.err != nil {
+		srvCancel()
+		return nil, fmt.Errorf("connect: %w%s", res.err, stderrSuffix(stderr))
+	}
+	session := res.session
 
 	// Tool discovery gets its own deadline: the connect timeout covers the
 	// handshake, and a server that completes it and then never answers
@@ -268,6 +268,117 @@ func connectServer(parent context.Context, name string, sc ServerConfig, opts Op
 		callTimeout: opts.callTimeout(),
 		cancel:      srvCancel,
 	}, nil
+}
+
+// serverTransport builds the MCP transport for one server entry: a stdio
+// command for stdio servers, or a Streamable HTTP client for remote ones. The
+// returned stderr buffer is nil for HTTP servers.
+func serverTransport(ctx context.Context, sc ServerConfig, opts Options) (mcpsdk.Transport, *boundedBuffer, error) {
+	if isHTTPConfig(sc) {
+		t, err := streamableTransport(ctx, sc, opts)
+		return t, nil, err
+	}
+	env, err := resolveEnvValues(ctx, sc.Env, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	cmd := exec.CommandContext(ctx, sc.Command, sc.Args...)
+	cmd.Env = serverEnv(opts.Env, env)
+	cmd.Dir = sc.Cwd
+	if cmd.Dir == "" {
+		cmd.Dir = opts.WorkDir
+	}
+	stderr := &boundedBuffer{limit: stderrLimit}
+	cmd.Stderr = stderr
+	return &mcpsdk.CommandTransport{Command: cmd}, stderr, nil
+}
+
+// streamableTransport builds the Streamable HTTP transport for a remote
+// server. Protocol version negotiation, session handling (Mcp-Session-Id,
+// the standalone GET stream, DELETE on close) and retries belong to the SDK's
+// transport; go-pi only supplies the endpoint, the headers and (when
+// configured) the OAuth handler.
+func streamableTransport(ctx context.Context, sc ServerConfig, opts Options) (mcpsdk.Transport, error) {
+	headers, err := resolveHeaderValues(ctx, sc.Headers, opts)
+	if err != nil {
+		return nil, err
+	}
+	t := &mcpsdk.StreamableClientTransport{Endpoint: sc.URL}
+	if len(headers) > 0 {
+		t.HTTPClient = &http.Client{Transport: headerTransport{headers: headers}}
+	}
+	if usesOAuth(sc) {
+		handler, err := newOAuthHandler(ctx, sc, opts)
+		if err != nil {
+			return nil, err
+		}
+		t.OAuthHandler = handler
+	}
+	return t, nil
+}
+
+// headerTransport adds the configured headers to every request the MCP
+// transport sends. Headers are injected at the HTTP client layer rather than
+// by wrapping the transport: the SDK's transport is consulted through optional
+// interfaces a wrapper would hide, which would silently disable session
+// callbacks such as the standalone SSE stream.
+//
+// The SDK restricts redirects to the request's origin unless the client sets
+// CheckRedirect, so a configured client keeps credential headers from
+// following an off-origin redirect.
+type headerTransport struct {
+	base    http.RoundTripper
+	headers map[string]string
+}
+
+func (h headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := h.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	clone := req.Clone(req.Context())
+	for k, v := range h.headers {
+		clone.Header.Set(k, v)
+	}
+	return base.RoundTrip(clone)
+}
+
+// connectResult is one server's handshake outcome.
+type connectResult struct {
+	session *mcpsdk.ClientSession
+	err     error
+}
+
+// awaitHandshake waits for a server handshake. The network wait is bounded by
+// timeout; while an OAuth sign-in waits for the user the deadline is paused
+// (the sign-in has the fetcher's own timeout), and when the sign-in ends the
+// remaining network work gets a fresh timeout budget. timedOut reports an
+// expired network budget.
+func awaitHandshake(done <-chan connectResult, timeout time.Duration, interaction *oauthInteraction) (connectResult, bool) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	events := interaction.Events()
+	for {
+		select {
+		case res := <-done:
+			return res, false
+		case <-events:
+			if interaction.Active() {
+				// The sign-in waits for the user: pause the network deadline
+				// instead of charging the sign-in against it.
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				continue
+			}
+			timer.Reset(timeout)
+		case <-timer.C:
+			return connectResult{}, true
+		}
+	}
 }
 
 // listTools asks the server for every tool it exposes, following the
@@ -446,6 +557,9 @@ func serverEnv(base []string, extra map[string]string) []string {
 
 // stderrSuffix renders a server's captured stderr for an error message.
 func stderrSuffix(stderr *boundedBuffer) string {
+	if stderr == nil {
+		return ""
+	}
 	text := strings.TrimSpace(stderr.String())
 	if text == "" {
 		return ""

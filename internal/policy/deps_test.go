@@ -21,9 +21,10 @@ import (
 var allowedModules = map[string]string{
 	"golang.org/x/image": "BMP/WebP decoder registration (coding/imageresize.go)",
 	"golang.org/x/text":  "collation and Unicode normalization (coding/tools.go, coding/editmatch.go), and JavaScript's toLowerCase (internal/jstext/lower.go)",
-	// The MCP bridge (mcp/bridge.go) speaks the protocol through the official
-	// Go MCP SDK. Owner ruling 2026-09-29 in docs/UPSTREAM.md (E2).
-	"github.com/modelcontextprotocol/go-sdk": "MCP client: JSON-RPC over stdio, the initialize handshake, tools/list and tools/call, protocol-version negotiation (mcp/bridge.go)",
+	// The MCP bridge (mcp/bridge.go, mcp/oauth.go) speaks the protocol
+	// through the official Go MCP SDK. Owner ruling 2026-09-29 in
+	// docs/UPSTREAM.md (E2).
+	"github.com/modelcontextprotocol/go-sdk": "MCP client: JSON-RPC over stdio and Streamable HTTP, the initialize handshake, tools/list and tools/call, protocol-version negotiation, sessions and OAuth (mcp/bridge.go, mcp/oauth.go)",
 	"github.com/google/jsonschema-go":        "JSON Schema for the MCP tools' input schemas (transitive, via the MCP SDK)",
 	"github.com/segmentio/encoding":          "JSON codec used by the MCP SDK's transport (transitive, via the MCP SDK)",
 	"github.com/segmentio/asm":               "assembly fast paths of segmentio/encoding (transitive, via the MCP SDK)",
