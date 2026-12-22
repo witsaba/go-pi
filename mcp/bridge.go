@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -52,6 +53,9 @@ type Options struct {
 	// WorkDir is the working directory of the server processes that do not
 	// name one of their own.
 	WorkDir string
+	// OAuthPrompt receives the authorization URL when a remote server needs
+	// OAuth. Zero means os.Stderr.
+	OAuthPrompt io.Writer
 }
 
 func (o Options) connectTimeout() time.Duration {
@@ -232,6 +236,7 @@ func connectServer(parent context.Context, name string, sc ServerConfig, opts Op
 	}()
 
 	var session *mcpsdk.ClientSession
+	timeout := handshakeTimeout(sc, opts)
 	select {
 	case res := <-done:
 		if res.err != nil {
@@ -239,12 +244,12 @@ func connectServer(parent context.Context, name string, sc ServerConfig, opts Op
 			return nil, fmt.Errorf("connect: %w%s", res.err, stderrSuffix(stderr))
 		}
 		session = res.session
-	case <-time.After(opts.connectTimeout()):
+	case <-time.After(timeout):
 		// Stop the process; the pending connect then fails and its goroutine
 		// returns.
 		srvCancel()
 		<-done
-		return nil, fmt.Errorf("connect: timed out after %s%s", opts.connectTimeout(), stderrSuffix(stderr))
+		return nil, fmt.Errorf("connect: timed out after %s%s", timeout, stderrSuffix(stderr))
 	}
 
 	// Tool discovery gets its own deadline: the connect timeout covers the
@@ -304,6 +309,13 @@ func streamableTransport(ctx context.Context, sc ServerConfig, opts Options) (mc
 	if len(headers) > 0 {
 		t.HTTPClient = &http.Client{Transport: headerTransport{headers: headers}}
 	}
+	if usesOAuth(sc) {
+		handler, err := newOAuthHandler(ctx, sc, opts)
+		if err != nil {
+			return nil, err
+		}
+		t.OAuthHandler = handler
+	}
 	return t, nil
 }
 
@@ -331,6 +343,18 @@ func (h headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		clone.Header.Set(k, v)
 	}
 	return base.RoundTrip(clone)
+}
+
+// handshakeTimeout bounds one server's handshake. The handshake of an OAuth
+// server includes the interactive authorization, so it is bounded by the
+// callback wait (plus a margin) rather than by the connect timeout: a
+// fifteen-second default must not cancel the user's browser sign-in.
+func handshakeTimeout(sc ServerConfig, opts Options) time.Duration {
+	timeout := opts.connectTimeout()
+	if isHTTPConfig(sc) && usesOAuth(sc) && timeout < oauthCallbackTimeout+time.Minute {
+		return oauthCallbackTimeout + time.Minute
+	}
+	return timeout
 }
 
 // listTools asks the server for every tool it exposes, following the
