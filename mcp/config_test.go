@@ -79,14 +79,63 @@ func TestLoadSkipsProjectFileWhenUntrusted(t *testing.T) {
 	}
 }
 
+func TestLoadAcceptsHTTPServers(t *testing.T) {
+	dir := t.TempDir()
+	global := filepath.Join(dir, "mcp.json")
+	writeFile(t, global, `{"mcpServers":{
+		"remote":{"url":"https://example.com/mcp"},
+		"typed":{"type":"http","url":"https://example.com/mcp","headers":{"Authorization":"Bearer t"}},
+		"stream":{"type":"streamable-http","url":"http://127.0.0.1:8080/mcp"},
+		"oauth":{"url":"https://example.com/oauth","oauth":{"clientId":"id","clientSecret":"secret","scope":"read","clientRegistration":"dcr","callbackPort":8765}},
+		"local":{"command":"local-server"}
+	}}`)
+
+	cfg, err := Loader{GlobalPath: global}.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Diagnostics) != 0 {
+		t.Fatalf("diagnostics = %v, want none", cfg.Diagnostics)
+	}
+	if len(cfg.Servers) != 5 {
+		t.Fatalf("servers = %d (%v), want 5", len(cfg.Servers), cfg.Servers)
+	}
+	if got := cfg.Servers["remote"].URL; got != "https://example.com/mcp" {
+		t.Errorf("remote url = %q", got)
+	}
+	if got := cfg.Servers["typed"].Headers["Authorization"]; got != "Bearer t" {
+		t.Errorf("typed authorization header = %q", got)
+	}
+	if got := cfg.Servers["stream"].Type; got != "streamable-http" {
+		t.Errorf("stream type = %q", got)
+	}
+	oc := cfg.Servers["oauth"].OAuth
+	if oc == nil {
+		t.Fatal("oauth config = nil, want the parsed object")
+	}
+	if oc.ClientID != "id" || oc.ClientSecret != "secret" || oc.Scope != "read" || oc.ClientRegistration != "dcr" || oc.CallbackPort != 8765 {
+		t.Errorf("oauth config = %+v", *oc)
+	}
+	if cfg.Servers["local"].Command != "local-server" {
+		t.Errorf("local command = %q", cfg.Servers["local"].Command)
+	}
+}
+
 func TestLoadReportsInvalidEntries(t *testing.T) {
 	dir := t.TempDir()
 	global := filepath.Join(dir, "mcp.json")
 	writeFile(t, global, `{"mcpServers":{
 		"bad name":{"command":"x"},
-		"remote":{"url":"https://example.com/mcp"},
+		"sse":{"type":"sse","url":"https://example.com/sse"},
+		"grpc":{"type":"grpc","command":"x"},
+		"nourl":{"type":"http"},
+		"ftp":{"type":"http","url":"ftp://example.com/mcp"},
 		"nocmd":{"args":["x"]},
-		"typed":{"command":"x","type":"http"},
+		"stdioheaders":{"command":"x","headers":{"A":"b"}},
+		"stdiooauth":{"command":"x","oauth":{"clientId":"id"}},
+		"stdioauth":{"command":"x","auth":{"provider":"p"}},
+		"plainhttp":{"url":"http://example.com/mcp"},
+		"badreg":{"url":"https://example.com/mcp","oauth":{"clientRegistration":"magic"}},
 		"good":{"command":"good-server"}
 	}}`)
 
@@ -100,24 +149,76 @@ func TestLoadReportsInvalidEntries(t *testing.T) {
 	if _, ok := cfg.Servers["good"]; !ok {
 		t.Fatalf("servers = %v, want good", cfg.Servers)
 	}
-	if len(cfg.Diagnostics) != 4 {
-		t.Fatalf("diagnostics = %v, want 4", cfg.Diagnostics)
+	if len(cfg.Diagnostics) != 11 {
+		t.Fatalf("diagnostics = %v, want 11", cfg.Diagnostics)
 	}
 	byServer := map[string]string{}
 	for _, d := range cfg.Diagnostics {
 		byServer[d.Server] = d.Message
 	}
-	if !strings.Contains(byServer["bad name"], "name") {
-		t.Errorf("bad-name diagnostic = %q", byServer["bad name"])
+	for server, want := range map[string]string{
+		"bad name":     "name",
+		"sse":          "legacy SSE transport is not supported",
+		"grpc":         "unsupported type",
+		"nourl":        "missing url",
+		"ftp":          "http or https",
+		"nocmd":        "command",
+		"stdioheaders": "http",
+		"stdiooauth":   "http",
+		"stdioauth":    "auth",
+		"plainhttp":    "oauth requires an https URL",
+		"badreg":       "clientRegistration",
+	} {
+		if !strings.Contains(byServer[server], want) {
+			t.Errorf("%s diagnostic = %q, want it to mention %q", server, byServer[server], want)
+		}
 	}
-	if !strings.Contains(byServer["remote"], "url") {
-		t.Errorf("remote diagnostic = %q", byServer["remote"])
+}
+
+func TestLoadRejectsAuthInProjectFile(t *testing.T) {
+	dir := t.TempDir()
+	project := filepath.Join(dir, ".pi", "mcp.json")
+	writeFile(t, project, `{"mcpServers":{"p":{"url":"https://example.com/mcp","auth":{"provider":"corp"}}}}`)
+
+	cfg, err := Loader{ProjectPaths: []string{project}, ProjectTrusted: true}.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
 	}
-	if !strings.Contains(byServer["nocmd"], "command") {
-		t.Errorf("no-command diagnostic = %q", byServer["nocmd"])
+	if len(cfg.Servers) != 0 {
+		t.Fatalf("servers = %v, want none", cfg.Servers)
 	}
-	if !strings.Contains(byServer["typed"], "type") {
-		t.Errorf("typed diagnostic = %q", byServer["typed"])
+	if len(cfg.Diagnostics) != 1 {
+		t.Fatalf("diagnostics = %v, want one", cfg.Diagnostics)
+	}
+	if !strings.Contains(cfg.Diagnostics[0].Message, "auth is only allowed in the global mcp.json") {
+		t.Errorf("diagnostic = %q", cfg.Diagnostics[0].Message)
+	}
+}
+
+func TestLoadAllowsIDTOAuthOnlyOnHTTPSOrLocalhost(t *testing.T) {
+	dir := t.TempDir()
+	global := filepath.Join(dir, "mcp.json")
+	writeFile(t, global, `{"mcpServers":{
+		"loopback":{"url":"http://localhost:9000/mcp","oauth":{"clientId":"id"}},
+		"v6":{"url":"http://[::1]:9000/mcp","oauth":{"clientId":"id"}},
+		"remote":{"url":"http://example.com/mcp","oauth":{"clientId":"id"}},
+		"header":{"url":"http://example.com/mcp","headers":{"Authorization":"Bearer t"}}
+	}}`)
+
+	cfg, err := Loader{GlobalPath: global}.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	for _, name := range []string{"loopback", "v6", "header"} {
+		if _, ok := cfg.Servers[name]; !ok {
+			t.Errorf("servers = %v, want %q accepted", cfg.Servers, name)
+		}
+	}
+	if _, ok := cfg.Servers["remote"]; ok {
+		t.Errorf("servers = %v, want the plain-http oauth server rejected", cfg.Servers)
+	}
+	if len(cfg.Diagnostics) != 1 {
+		t.Fatalf("diagnostics = %v, want one", cfg.Diagnostics)
 	}
 }
 

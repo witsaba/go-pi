@@ -1,11 +1,12 @@
 // Package mcp bridges Model Context Protocol servers into go-pi.
 //
-// A bridge connects to MCP servers over stdio (the only transport this build
-// supports), lists their tools and exposes each one to the model as a pi tool
-// named "mcp__<server>__<tool>". Servers are configured through an mcp.json
-// file, in the shape MCP clients conventionally use:
+// A bridge connects to MCP servers over stdio or Streamable HTTP, lists their
+// tools and exposes each one to the model as a pi tool named
+// "mcp__<server>__<tool>". Servers are configured through an mcp.json file, in
+// the shape MCP clients conventionally use:
 //
 //	{"mcpServers": {"docs": {"command": "docs-server", "args": ["--root", "."]}}}
+//	{"mcpServers": {"remote": {"url": "https://example.com/mcp"}}}
 //
 // This package deliberately depends on nothing but the official Go MCP SDK
 // and go-pi's own agent and ai packages.
@@ -14,31 +15,74 @@ package mcp
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 )
 
 // ServerConfig is one MCP server entry in an mcp.json file.
 type ServerConfig struct {
-	// Type is the transport the entry asks for. Only "stdio" (the default)
-	// is supported; anything else is reported and the entry is skipped.
+	// Type is the transport the entry asks for: "stdio", "http" or
+	// "streamable-http". Empty means stdio, or Streamable HTTP when the entry
+	// carries a URL. Anything else is reported and the entry is skipped.
 	Type string `json:"type,omitempty"`
-	// Command is the executable that starts the server. It is required.
+	// Command is the executable that starts a stdio server. It is required
+	// for stdio servers.
 	Command string `json:"command,omitempty"`
 	// Args are the arguments passed to Command.
 	Args []string `json:"args,omitempty"`
 	// Env holds extra environment variables for the server process, on top of
-	// the environment go-pi itself runs with.
+	// the environment go-pi itself runs with. Values may use $VAR, ${VAR},
+	// a leading !command and the $$ / $! escapes.
 	Env map[string]string `json:"env,omitempty"`
 	// Cwd is the server process's working directory. It defaults to the
 	// session's working directory.
 	Cwd string `json:"cwd,omitempty"`
-	// URL is the endpoint of a remote server. Remote servers are not
-	// supported by this build; an entry that carries one is reported and
-	// skipped rather than silently ignored.
+	// URL is the MCP endpoint of a Streamable HTTP server.
 	URL string `json:"url,omitempty"`
+	// Headers are the HTTP headers sent to a Streamable HTTP server. Values
+	// may use $VAR, ${VAR}, a leading !command and the $$ / $! escapes.
+	Headers map[string]string `json:"headers,omitempty"`
+	// OAuth configures the OAuth client of a Streamable HTTP server. When it
+	// is absent and no Authorization header is configured, the server still
+	// uses OAuth (the transport default).
+	OAuth *OAuthConfig `json:"oauth,omitempty"`
+	// Auth names an upstream pi auth provider. The Go SDK has no provider
+	// registry, so an entry that carries one is reported and skipped.
+	Auth *AuthConfig `json:"auth,omitempty"`
+}
+
+// OAuthConfig is the OAuth client configuration of a Streamable HTTP server.
+type OAuthConfig struct {
+	// ClientID is a pre-registered OAuth client ID.
+	ClientID string `json:"clientId,omitempty"`
+	// ClientSecret is the pre-registered client secret. It may use $VAR,
+	// ${VAR} and !command.
+	ClientSecret string `json:"clientSecret,omitempty"`
+	// CallbackPort is the port of the local loopback listener that receives
+	// the authorization redirect.
+	CallbackPort int `json:"callbackPort,omitempty"`
+	// CallbackURL is the full redirect URL. It defaults to
+	// http://127.0.0.1:<CallbackPort>/callback.
+	CallbackURL string `json:"callbackUrl,omitempty"`
+	// Scope is the space-separated scope list to request.
+	Scope string `json:"scope,omitempty"`
+	// ClientName is the display name used when registering the client.
+	ClientName string `json:"clientName,omitempty"`
+	// ClientRegistration is how the client registers: "auto" (the default),
+	// "dcr" or "cimd".
+	ClientRegistration string `json:"clientRegistration,omitempty"`
+	// AuthServerMetadataURL overrides the authorization server metadata URL.
+	AuthServerMetadataURL string `json:"authServerMetadataUrl,omitempty"`
+}
+
+// AuthConfig is an upstream pi auth provider reference.
+type AuthConfig struct {
+	// Provider names a pi-configured auth provider.
+	Provider string `json:"provider,omitempty"`
 }
 
 // Diagnostic reports a configuration or runtime problem that did not stop the
@@ -130,7 +174,7 @@ func (l Loader) Load() (Config, error) {
 	cfg := Config{Servers: map[string]ServerConfig{}}
 
 	if l.GlobalPath != "" {
-		if err := l.read(&cfg, l.GlobalPath); err != nil {
+		if err := l.read(&cfg, l.GlobalPath, false); err != nil {
 			return cfg, err
 		}
 	}
@@ -158,7 +202,7 @@ func (l Loader) Load() (Config, error) {
 		}
 		return cfg, nil
 	}
-	if err := l.read(&cfg, projectPath); err != nil {
+	if err := l.read(&cfg, projectPath, true); err != nil {
 		return cfg, err
 	}
 	return cfg, nil
@@ -195,7 +239,7 @@ func (l Loader) entries(path string) (map[string]ServerConfig, error) {
 
 // read reads one configuration file into cfg, validating every entry. A
 // project file overrides a global entry with the same server name.
-func (l Loader) read(cfg *Config, path string) error {
+func (l Loader) read(cfg *Config, path string, isProject bool) error {
 	entries, err := l.entries(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -207,40 +251,111 @@ func (l Loader) read(cfg *Config, path string) error {
 
 	for _, name := range sortedKeys(entries) {
 		sc := entries[name]
-		if !serverNamePattern.MatchString(name) {
+		if msg := validateEntry(name, sc, isProject); msg != "" {
 			cfg.Diagnostics = append(cfg.Diagnostics, Diagnostic{
 				Source:  path,
 				Server:  name,
-				Message: fmt.Sprintf("invalid server name %q: use letters, digits, %q and %q", name, "-", "_"),
-			})
-			continue
-		}
-		switch {
-		case sc.Type != "" && sc.Type != "stdio":
-			cfg.Diagnostics = append(cfg.Diagnostics, Diagnostic{
-				Source:  path,
-				Server:  name,
-				Message: fmt.Sprintf("unsupported type %q: only stdio servers are supported", sc.Type),
-			})
-			continue
-		case sc.URL != "":
-			cfg.Diagnostics = append(cfg.Diagnostics, Diagnostic{
-				Source:  path,
-				Server:  name,
-				Message: "url servers are not supported: only stdio servers are supported",
-			})
-			continue
-		case sc.Command == "":
-			cfg.Diagnostics = append(cfg.Diagnostics, Diagnostic{
-				Source:  path,
-				Server:  name,
-				Message: "missing command",
+				Message: msg,
 			})
 			continue
 		}
 		cfg.Servers[name] = sc
 	}
 	return nil
+}
+
+// validateEntry checks one server entry and returns the reason it must be
+// skipped, or "" when the entry is usable.
+func validateEntry(name string, sc ServerConfig, isProject bool) string {
+	if !serverNamePattern.MatchString(name) {
+		return fmt.Sprintf("invalid server name %q: use letters, digits, %q and %q", name, "-", "_")
+	}
+	switch sc.Type {
+	case "", "stdio", "http", "streamable-http":
+	case "sse":
+		return "legacy SSE transport is not supported; use the streamable HTTP URL"
+	default:
+		return fmt.Sprintf("unsupported type %q: use %q, %q or %q", sc.Type, "stdio", "http", "streamable-http")
+	}
+	if sc.Auth != nil {
+		if isProject {
+			return "auth is only allowed in the global mcp.json"
+		}
+		return "auth providers are not supported"
+	}
+	if !isHTTPConfig(sc) {
+		if sc.URL != "" {
+			return "stdio servers do not use a url"
+		}
+		if len(sc.Headers) > 0 {
+			return "headers are only supported on http servers"
+		}
+		if sc.OAuth != nil {
+			return "oauth is only supported on http servers"
+		}
+		if sc.Command == "" {
+			return "missing command"
+		}
+		return ""
+	}
+	if sc.URL == "" {
+		return "missing url"
+	}
+	u, err := url.Parse(sc.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return "url must be an http or https URL"
+	}
+	if sc.OAuth != nil {
+		switch sc.OAuth.ClientRegistration {
+		case "", "auto", "dcr", "cimd":
+		default:
+			return fmt.Sprintf("oauth.clientRegistration %q is not supported: use %q, %q or %q", sc.OAuth.ClientRegistration, "auto", "dcr", "cimd")
+		}
+	}
+	// OAuth is the transport's default for an HTTP server without an
+	// Authorization header, so its credentials must not cross plain HTTP to a
+	// remote host.
+	if usesOAuth(sc) && !secureForOAuth(u) {
+		return "oauth requires an https URL, or http on localhost, 127.0.0.1 or [::1]"
+	}
+	return ""
+}
+
+// isHTTPConfig reports whether an entry asks for the Streamable HTTP
+// transport: an explicit http type, or a url without a stdio type.
+func isHTTPConfig(sc ServerConfig) bool {
+	switch sc.Type {
+	case "http", "streamable-http":
+		return true
+	case "stdio":
+		return false
+	default:
+		return sc.URL != ""
+	}
+}
+
+// usesOAuth reports whether an HTTP entry will use OAuth: it does unless the
+// entry configures an Authorization header itself (case-insensitive).
+func usesOAuth(sc ServerConfig) bool {
+	for k := range sc.Headers {
+		if strings.EqualFold(k, "Authorization") {
+			return false
+		}
+	}
+	return true
+}
+
+// secureForOAuth reports whether an endpoint may carry OAuth credentials:
+// https anywhere, or plain http on the loopback host only.
+func secureForOAuth(u *url.URL) bool {
+	if u.Scheme == "https" {
+		return true
+	}
+	switch u.Hostname() {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
 }
 
 // sortedKeys returns the map keys in a stable order, so diagnostics and the

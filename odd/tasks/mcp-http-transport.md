@@ -1,0 +1,63 @@
+# MCP Streamable HTTP transport
+
+Objective: let go-pi's MCP bridge connect to remote MCP servers over Streamable HTTP, with header value resolution and OAuth, mirroring upstream pi 1.10 behaviour on top of the pinned official Go SDK.
+Branch: `feature/mcp-http-transport` (from `main` @ 11011ca). Delivery strategy: work-unit commits. Test runner: `go test ./...`.
+
+## Specs
+
+- **S1** — "implementing http/SSE transport on the MCP in go-pi"
+  Acceptance: an `mcpServers` entry carrying a `url` (with or without `type: "http"`) connects to a remote MCP server and its tools are exposed through `Bridge.Tools()` and `CallTool` exactly like stdio tools (`mcp__<server>__<tool>`, 64-char cap unchanged).
+  Constraint: "http/SSE" means the Streamable HTTP transport (2025-11-25 and the stateless 2026-07-28 revision); its SSE streaming inside POST responses is part of that transport, not the legacy HTTP+SSE transport.
+
+- **S2** — Transport contract.
+  Constraint: Streamable HTTP is provided by the pinned SDK's `mcp.StreamableClientTransport` (go-sdk v1.9.1, `mcp/streamable.go:2158-2205`); go-pi does not re-implement HTTP JSON-RPC or hand-set `Mcp-Session-Id` / `Mcp-Protocol-Version`. Protocol negotiation is the SDK's: `server/discover` first, legacy `initialize` at 2025-11-25 otherwise, accepting 2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05.
+
+- **S3** — Legacy SSE excluded.
+  Constraint: `type: "sse"` is a per-server diagnostic reading `legacy SSE transport is not supported; use the streamable HTTP URL` (upstream wording); no Streamable HTTP → legacy SSE fallback exists; 405 on the GET stream means "no GET stream", not downgrade.
+
+- **S4** — Config shape.
+  Constraint: `type` accepts `""`, `"stdio"`, `"http"`, `"streamable-http"`. HTTP servers require `url` matching `^https?://`; a `url`-only entry is an HTTP server (upstream parity). HTTP servers accept `headers` (string map) and `oauth` (object). stdio entries keep `command`/`args`/`env`/`cwd` unchanged. New diagnostics: `unsupported type %q: use "stdio", "http" or "streamable-http"`, `missing url`, `url must be an http or https URL`, `missing command` (stdio, unchanged). The retired strings `unsupported type %q: only stdio servers are supported` and `url servers are not supported: only stdio servers are supported` are removed. Invalid entries are reported and skipped; other servers still connect.
+
+- **S5** — Value resolution.
+  Constraint: `env` values, `headers` values and `oauth.clientSecret` resolve `$VAR`, `${VAR}`, `!command` (whole value only) and the `$$` / `$!` escapes, at connect time. An unresolvable value skips that server with a diagnostic naming the variable or command (upstream wording: `Failed to resolve <desc> from environment variable: NAME`). Resolved values never appear in diagnostics, logs, or error text.
+
+- **S6** — OAuth.
+  Constraint: an HTTP server defaults to OAuth unless an `Authorization` header (case-insensitive) is configured. `oauth` fields mirror upstream: `clientId`, `clientSecret`, `callbackPort`, `callbackUrl`, `scope`, `clientName`, `clientRegistration` (`auto|dcr|cimd`), `authServerMetadataUrl`. The handler is `auth.NewAuthorizationCodeHandler` from the pinned SDK; go-pi supplies the embedder half: a loopback callback listener and URL presentation, token persistence policy, and the https/localhost URL rule for OAuth servers. Upstream's `auth: {provider}` has no equivalent in the Go SDK: an entry carrying `auth` is reported and skipped (`auth is only allowed in the global mcp.json` in a project file, `auth providers are not supported` otherwise) — recorded divergence.
+
+- **S7** — No behavioural drift for stdio.
+  Constraint: stdio servers, `--no-mcp`, `--trust-project`, tool naming, schema checks, pagination and result mapping are unchanged; the project file stays trust-gated.
+
+- **S8** — Dependencies stay allowlisted.
+  Constraint: the bridge adds no module outside the allowlist in `internal/policy/deps_test.go`; the go-sdk allowlist reason text is updated to name stdio and Streamable HTTP.
+
+- **S9** — Docs.
+  Constraint: `docs/mcp.md` drops "stdio servers and tools only" and documents the remote form, headers and OAuth; `docs/UPSTREAM.md` row 21 records what is now discharged and what remains (resources, prompts).
+
+## Tasks
+
+- **T1** — Extend `ServerConfig` (`headers`, `oauth`, `auth`) and validation for `http`/`streamable-http`, `sse` rejection, url scheme, missing command/url. Links S3, S4. Route: inline. Status: pending.
+- **T2** — Config value resolution (`$VAR`/`${VAR}`/`!command`/escapes) with exact errors, applied to `env`, `headers`, `oauth.clientSecret`. Links S5. Route: inline. Status: pending.
+- **T3** — Transport seam in `mcp/bridge.go`: split transport construction out of `connectServer` into stdio vs `StreamableClientTransport`; inject headers via the `HTTPClient` `RoundTripper` (never wrap the transport); HTTP session lifetime tied to the per-server context; connect/list-tools timeouts and diagnostics reused as-is. Links S1, S2, S4, S7. Route: inline. Status: pending.
+- **T4** — HTTP integration tests: `httptest.NewServer(mcp.NewStreamableHTTPHandler(...))` hosting `mcp.NewServer` + `AddTool`, covering stateful (2025-11-25 `initialize`, session DELETE on `Close`, 404 session expiry diagnostic) and stateless (2026-07-28 `Stateless: true`, `server/discover`) servers, header delivery, `405` GET-stream tolerance, skipped invalid entries alongside a healthy server. Links S1, S2, S4, S5. Route: inline. Status: pending.
+- **T5a** — Wire `auth.NewAuthorizationCodeHandler` into the Streamable HTTP transport: map `oauth` config to `AuthorizationCodeHandlerConfig`, attach the handler only when no `Authorization` header is configured. Links S6. Route: inline. Status: pending.
+- **T5b** — Implement the embedder half of OAuth: an `AuthorizationCodeFetcher` that binds a loopback listener on callbackPort/callbackUrl, presents the authorization URL to the user, validates state/iss and returns code+state+iss; decide token persistence (in-memory per process) and record the choice; enforce the https/localhost URL rule for OAuth servers. Links S6. Route: inline. Status: pending.
+- **T6** — Dependency policy: update the go-sdk allowlist reason; add `golang.org/x/oauth2` as a direct requirement if T5 imports it. Links S8. Route: inline. Status: pending.
+- **T7** — Docs and parity ledger: `docs/mcp.md`, `docs/UPSTREAM.md` row 21. Links S9. Route: inline. Status: pending.
+- **T8** — Verification: `go test ./...`, differential check of stdio config/connect behaviour against the base commit (shared validation code changed), then RDD assess and independent verification for the named high-risk items. Links S3, S4, S5, S6. Route: gentle-ai-verify. Status: pending.
+
+## Risk
+
+- T1: item 3 — the config format gains fields and two published diagnostic strings change.
+- T2: item 3 — resolution semantics change what `env` values mean.
+- T3/T4: item 2 — headers carry credentials; resolved values must never reach diagnostics.
+- T5a/T5b: item 2 — OAuth tokens and client secrets, callback listener binding, token storage.
+→ Verification rule fires: named items 2 and 3 → independent `gentle-ai-verify` after the candidate is complete; RDD assess on the work-unit commit.
+
+## Log
+
+- **L1** (2026-12-16) — User request, verbatim: "explore the MCP implementation, i need you web research about the latest MCP versions and contratcs and even check the MCP implementation for the original Pi agent and build a ODD plan for implementing http/SSE transport on the MCP in go-pi".
+- **L2** (2026-12-16) — Scope decision (user): Streamable HTTP only; legacy HTTP+SSE excluded.
+- **L3** (2026-12-16) — Scope decision (user): headers + `$VAR`/`${VAR}`/`!command` expansion + OAuth are in scope.
+- **L4** (2026-12-16) — Research: current revision 2026-07-28 (stateless, POST-only); 2025-11-25 is the last revision with sessions, GET stream and `Last-Event-ID`; HTTP+SSE deprecated since 2025-03-26. Upstream pi 1.10.0 has its own `pi-mcp` with `StreamableHttpTransport`, no legacy SSE, no fallback. go-sdk v1.9.1 already negotiates 2026-07-28 via `server/discover` and falls back to `initialize` at 2025-11-25.
+- **L5** (2026-12-16) — Open risk on the OAuth surface closed by probing go-sdk v1.9.1: `auth.AuthorizationCodeHandler` ships PRM/AS discovery, CIMD→pre-registered→DCR registration, PKCE, RFC 9207, refresh and `insufficient_scope` step-up; the embedder supplies `AuthorizationCodeFetcher` + `RedirectURL`; no loopback listener, no browser open, no token persistence. T5 split into T5a (wire handler) and T5b (callback fetcher + storage policy).
+- **L6** (2026-12-16) — Worktree: `feature/mcp-http-transport` in `../go-pi-worktrees/mcp-http-transport` from `main` @ 11011ca.
