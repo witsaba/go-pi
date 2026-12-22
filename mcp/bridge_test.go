@@ -32,23 +32,11 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// serveHelper runs an MCP server with a few tools over stdio.
-func serveHelper() error {
+// newHelperServer builds the MCP server the tests expose: the echo, image,
+// broken and hang tools. It carries no transport, so a test can serve it over
+// stdio or Streamable HTTP.
+func newHelperServer() *mcpsdk.Server {
 	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "helper", Version: "1.0.0"}, nil)
-
-	if os.Getenv(helperSlowListEnv) != "" {
-		// A server that completes the handshake and then never answers
-		// tools/list.
-		srv.AddReceivingMiddleware(func(next mcpsdk.MethodHandler) mcpsdk.MethodHandler {
-			return func(ctx context.Context, method string, req mcpsdk.Request) (mcpsdk.Result, error) {
-				if method == "tools/list" {
-					<-ctx.Done()
-					return nil, ctx.Err()
-				}
-				return next(ctx, method, req)
-			}
-		})
-	}
 
 	srv.AddTool(&mcpsdk.Tool{
 		Name:        "echo",
@@ -105,6 +93,27 @@ func serveHelper() error {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	})
+
+	return srv
+}
+
+// serveHelper runs an MCP server with a few tools over stdio.
+func serveHelper() error {
+	srv := newHelperServer()
+
+	if os.Getenv(helperSlowListEnv) != "" {
+		// A server that completes the handshake and then never answers
+		// tools/list.
+		srv.AddReceivingMiddleware(func(next mcpsdk.MethodHandler) mcpsdk.MethodHandler {
+			return func(ctx context.Context, method string, req mcpsdk.Request) (mcpsdk.Result, error) {
+				if method == "tools/list" {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return next(ctx, method, req)
+			}
+		})
+	}
 
 	return srv.Run(context.Background(), &mcpsdk.StdioTransport{})
 }

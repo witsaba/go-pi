@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -78,7 +79,8 @@ type Bridge struct {
 	cancel context.CancelFunc
 }
 
-// Connect starts every server in cfg and connects to it over stdio.
+// Connect starts every server in cfg and connects to it over stdio or
+// Streamable HTTP.
 //
 // A server that fails to start is reported as a diagnostic and skipped: one
 // broken server must not cost the session its other servers. Connect returns
@@ -209,24 +211,14 @@ func truncateName(name string, limit int) string {
 func connectServer(parent context.Context, name string, sc ServerConfig, opts Options) (*Server, error) {
 	// The server's context outlives the handshake: the SDK ties the session
 	// to the context it was connected with, so the same context owns the
-	// process and the session.
+	// process (or the HTTP session) and the session.
 	srvCtx, srvCancel := context.WithCancel(parent)
 
-	cmd := exec.CommandContext(srvCtx, sc.Command, sc.Args...)
-	env, err := resolveEnvValues(srvCtx, sc.Env, opts)
+	transport, stderr, err := serverTransport(srvCtx, sc, opts)
 	if err != nil {
 		srvCancel()
 		return nil, err
 	}
-	cmd.Env = serverEnv(opts.Env, env)
-	cmd.Dir = sc.Cwd
-	if cmd.Dir == "" {
-		cmd.Dir = opts.WorkDir
-	}
-	stderr := &boundedBuffer{limit: stderrLimit}
-	cmd.Stderr = stderr
-
-	transport := &mcpsdk.CommandTransport{Command: cmd}
 	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: ClientName, Version: ClientVersion}, nil)
 
 	type connectResult struct {
@@ -273,6 +265,72 @@ func connectServer(parent context.Context, name string, sc ServerConfig, opts Op
 		callTimeout: opts.callTimeout(),
 		cancel:      srvCancel,
 	}, nil
+}
+
+// serverTransport builds the MCP transport for one server entry: a stdio
+// command for stdio servers, or a Streamable HTTP client for remote ones. The
+// returned stderr buffer is nil for HTTP servers.
+func serverTransport(ctx context.Context, sc ServerConfig, opts Options) (mcpsdk.Transport, *boundedBuffer, error) {
+	if isHTTPConfig(sc) {
+		t, err := streamableTransport(ctx, sc, opts)
+		return t, nil, err
+	}
+	env, err := resolveEnvValues(ctx, sc.Env, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	cmd := exec.CommandContext(ctx, sc.Command, sc.Args...)
+	cmd.Env = serverEnv(opts.Env, env)
+	cmd.Dir = sc.Cwd
+	if cmd.Dir == "" {
+		cmd.Dir = opts.WorkDir
+	}
+	stderr := &boundedBuffer{limit: stderrLimit}
+	cmd.Stderr = stderr
+	return &mcpsdk.CommandTransport{Command: cmd}, stderr, nil
+}
+
+// streamableTransport builds the Streamable HTTP transport for a remote
+// server. Protocol version negotiation, session handling (Mcp-Session-Id,
+// the standalone GET stream, DELETE on close) and retries belong to the SDK's
+// transport; go-pi only supplies the endpoint, the headers and (when
+// configured) the OAuth handler.
+func streamableTransport(ctx context.Context, sc ServerConfig, opts Options) (mcpsdk.Transport, error) {
+	headers, err := resolveHeaderValues(ctx, sc.Headers, opts)
+	if err != nil {
+		return nil, err
+	}
+	t := &mcpsdk.StreamableClientTransport{Endpoint: sc.URL}
+	if len(headers) > 0 {
+		t.HTTPClient = &http.Client{Transport: headerTransport{headers: headers}}
+	}
+	return t, nil
+}
+
+// headerTransport adds the configured headers to every request the MCP
+// transport sends. Headers are injected at the HTTP client layer rather than
+// by wrapping the transport: the SDK's transport is consulted through optional
+// interfaces a wrapper would hide, which would silently disable session
+// callbacks such as the standalone SSE stream.
+//
+// The SDK restricts redirects to the request's origin unless the client sets
+// CheckRedirect, so a configured client keeps credential headers from
+// following an off-origin redirect.
+type headerTransport struct {
+	base    http.RoundTripper
+	headers map[string]string
+}
+
+func (h headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := h.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	clone := req.Clone(req.Context())
+	for k, v := range h.headers {
+		clone.Header.Set(k, v)
+	}
+	return base.RoundTrip(clone)
 }
 
 // listTools asks the server for every tool it exposes, following the
@@ -451,6 +509,9 @@ func serverEnv(base []string, extra map[string]string) []string {
 
 // stderrSuffix renders a server's captured stderr for an error message.
 func stderrSuffix(stderr *boundedBuffer) string {
+	if stderr == nil {
+		return ""
+	}
 	text := strings.TrimSpace(stderr.String())
 	if text == "" {
 		return ""

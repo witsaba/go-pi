@@ -127,18 +127,33 @@ func isVarNameByte(c byte, first bool) bool {
 // resolveEnvValues resolves every value of a server's env map, in sorted key
 // order so diagnostics do not depend on map iteration.
 func resolveEnvValues(ctx context.Context, env map[string]string, opts Options) (map[string]string, error) {
-	if len(env) == 0 {
-		return env, nil
+	return resolveValues(ctx, "env", env, opts)
+}
+
+// resolveHeaderValues resolves every value of a server's header map.
+func resolveHeaderValues(ctx context.Context, headers map[string]string, opts Options) (map[string]string, error) {
+	return resolveValues(ctx, "header", headers, opts)
+}
+
+// resolveValues resolves every value of one configuration map. kind names the
+// map in diagnostics ("env", "header", "oauth.clientSecret").
+func resolveValues(ctx context.Context, kind string, values map[string]string, opts Options) (map[string]string, error) {
+	if len(values) == 0 {
+		return values, nil
 	}
 	r := resolverFor(opts.Env)
-	out := make(map[string]string, len(env))
-	keys := make([]string, 0, len(env))
-	for k := range env {
+	out := make(map[string]string, len(values))
+	keys := make([]string, 0, len(values))
+	for k := range values {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
-		resolved, err := r.resolve(ctx, fmt.Sprintf("env %q", k), env[k])
+		desc := fmt.Sprintf("%s %q", kind, k)
+		if kind == "oauth.clientSecret" {
+			desc = kind
+		}
+		resolved, err := r.resolve(ctx, desc, values[k])
 		if err != nil {
 			return nil, err
 		}
