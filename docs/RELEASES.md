@@ -35,8 +35,38 @@ module path, so they cannot install the fork.
 |---|---|---|---|---|---|
 | [`v1.11.39`](#v11139) | 2026-12-14 | `85a6d8c` | `9a1e8eb23` | pi-ai 1.10.0 | The fork's own module path: root `github.com/witsaba/go-pi` and `env` `github.com/witsaba/go-pi/env` — every import, all three `go.mod` files, the embedded pi-env daemons, the release automation and the docs re-pointed. First tag under the fork's path; the inherited `sky-valley/pi` tags cannot install it. Tags `v1.11.39` and `env/v1.11.39` |
 | [`v1.11.40`](#v11140) | 2026-12-14 | `71c4fc8` | `9a1e8eb23` | pi-ai 1.10.0 | The MCP bridge: stdio MCP servers, their tools exposed as `mcp__<server>__<tool>`, configured from `mcp.json`, on the official Go MCP SDK. Tags `v1.11.40` and `env/v1.11.40` |
+| [`v1.11.41`](#v11141) | 2026-12-22 | `2a1b7c5` | `9a1e8eb23` | pi-ai 1.10.0 | MCP over Streamable HTTP: remote servers, resolved headers and value expansion, OAuth sign-in; legacy SSE rejected. Tags `v1.11.41` and `env/v1.11.41` |
 
 ## Notes
+
+### v1.11.41
+MCP gains remote servers: a `url` entry in `mcp.json` connects over the
+Streamable HTTP transport, with resolved headers and OAuth sign-in.
+
+Across the release:
+- **Streamable HTTP servers**: `type: "http"` / `"streamable-http"`, or a plain
+  `url`, connects on the SDK's `StreamableClientTransport` — protocol
+  negotiation (2026-07-28 `server/discover`, 2025-11-25 `initialize`), sessions
+  and the optional GET SSE stream are the SDK's.
+- **Headers and value resolution**: `headers` and `env` values (and
+  `oauth.clientSecret`) accept `$VAR`, `${VAR}`, a leading `!command` and the
+  `$$` / `$!` escapes, resolved at connect time; resolved values never appear
+  in diagnostics.
+- **OAuth sign-in**: the authorization-code flow runs on the official SDK's
+  `AuthorizationCodeHandler`; go-pi prints the sign-in URL and serves the
+  loopback callback. Tokens stay in memory per process; the endpoint must be
+  https or loopback.
+- **Legacy SSE is excluded**: `type: "sse"` and `auth: {provider}` entries are
+  reported and skipped.
+- **Docs**: `docs/mcp.md` covers remote servers, headers and OAuth;
+  `docs/UPSTREAM.md` row 21 records what is discharged and what remains.
+
+Not in this release: MCP resources, MCP prompts, persisted OAuth tokens,
+`auth: {provider}` and `oauth.authServerMetadataUrl`. Upstream scope row 21
+stays open for them.
+
+Upstream is unchanged: the pin is still `9a1e8eb23` and the catalog is still
+pi-ai 1.10.0 (1,693 models across 44 providers).
 
 ### v1.11.40
 MCP support arrives as the stdio-and-tools subset of upstream scope row 21. A
