@@ -306,6 +306,9 @@ func validateEntry(name string, sc ServerConfig, isProject bool) string {
 		return "url must be an http or https URL"
 	}
 	if sc.OAuth != nil {
+		if p := sc.OAuth.CallbackPort; p < 0 || p > 65535 {
+			return fmt.Sprintf("oauth.callbackPort %d is not a valid port", p)
+		}
 		switch sc.OAuth.ClientRegistration {
 		case "", "auto", "dcr", "cimd":
 		default:

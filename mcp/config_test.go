@@ -136,6 +136,7 @@ func TestLoadReportsInvalidEntries(t *testing.T) {
 		"stdioauth":{"command":"x","auth":{"provider":"p"}},
 		"plainhttp":{"url":"http://example.com/mcp"},
 		"badreg":{"url":"https://example.com/mcp","oauth":{"clientRegistration":"magic"}},
+		"badport":{"url":"https://example.com/mcp","oauth":{"callbackPort":70000}},
 		"good":{"command":"good-server"}
 	}}`)
 
@@ -149,8 +150,8 @@ func TestLoadReportsInvalidEntries(t *testing.T) {
 	if _, ok := cfg.Servers["good"]; !ok {
 		t.Fatalf("servers = %v, want good", cfg.Servers)
 	}
-	if len(cfg.Diagnostics) != 11 {
-		t.Fatalf("diagnostics = %v, want 11", cfg.Diagnostics)
+	if len(cfg.Diagnostics) != 12 {
+		t.Fatalf("diagnostics = %v, want 12", cfg.Diagnostics)
 	}
 	byServer := map[string]string{}
 	for _, d := range cfg.Diagnostics {
@@ -168,6 +169,7 @@ func TestLoadReportsInvalidEntries(t *testing.T) {
 		"stdioauth":    "auth",
 		"plainhttp":    "oauth requires an https URL",
 		"badreg":       "clientRegistration",
+		"badport":      "callbackPort",
 	} {
 		if !strings.Contains(byServer[server], want) {
 			t.Errorf("%s diagnostic = %q, want it to mention %q", server, byServer[server], want)

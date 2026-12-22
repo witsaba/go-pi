@@ -71,7 +71,7 @@ repository must not be able to make the agent run arbitrary commands.
 | Disable | `pi --no-mcp` skips every configured server |
 | Transports | stdio and Streamable HTTP; a `url` without `type` is a Streamable HTTP server; the legacy `sse` type is reported and skipped |
 | Protocol versions | Negotiated by the MCP SDK: stateless 2026-07-28 via `server/discover`, otherwise `initialize` at 2025-11-25 |
-| Value resolution | `env` values, `headers` values and `oauth.clientSecret` accept `$VAR`, `${VAR}`, a leading `!command`, and the `$$` / `$!` escapes |
+| Value resolution | `env` values, `headers` values and `oauth.clientSecret` accept `$VAR`, `${VAR}`, a leading `!command`, and the `$$` / `$!` escapes; write `$$` for a literal `$` |
 | OAuth | The default for an HTTP server without an `Authorization` header. `oauth` configures `clientId`, `clientSecret`, `callbackPort`, `callbackUrl` (http on loopback), `scope`, `clientName`, `clientRegistration` (`auto`/`dcr`/`cimd`); the endpoint must be https or http on `localhost`, `127.0.0.1` or `[::1]` |
 | OAuth tokens | Held in memory per process, never written to disk; a new process signs in again |
 | Not supported | Legacy HTTP+SSE, `auth: {provider}` entries, `oauth.authServerMetadataUrl`, MCP resources, MCP prompts |
@@ -107,8 +107,8 @@ authorization URL when a server needs OAuth.
 
 ## Next step
 
-Upstream pi's MCP support is larger: remote servers, OAuth, resources and prompts. This
-port tracks that work in `docs/UPSTREAM.md` (scope row 21); the bridge here covers stdio,
-Streamable HTTP with header resolution and OAuth sign-in, and the tools subset. MCP
-resources, prompts, persisted OAuth tokens and `auth: {provider}` entries remain
-unported.
+Upstream pi's MCP support is larger: resources, prompts, persisted OAuth tokens and
+`auth: {provider}` entries. This port tracks that work in `docs/UPSTREAM.md` (scope row
+21); the bridge here covers stdio and Streamable HTTP servers with header resolution and
+OAuth sign-in, and the tools subset. MCP resources, prompts, persisted OAuth tokens and
+`auth: {provider}` entries remain unported.
